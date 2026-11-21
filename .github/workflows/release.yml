@@ -1,0 +1,131 @@
+name: Release QuixPosKassenbuch
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v1)'
+        required: true
+        default: 'v1'
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_NOTES: |
+            ## QuixPosKassenbuch
+
+            Read-only S3 backup & Kassenbuch viewer for QuixPOS receipts, returns, cancellations, daily reconciliations, and settings snapshots — with QR code onboarding and copyable 48-column monospaced receipt rendering.
+
+            ### Downloads
+            - **Windows (x64):** `QuixPosKassenbuch-windows-x64.exe`
+            - **macOS (Apple Silicon):** `QuixPosKassenbuch-macos.dmg`
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "${{ github.repository }}" --title "QuixPosKassenbuch $TAG" --notes "$RELEASE_NOTES" --draft=false --prerelease=false
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "QuixPosKassenbuch $TAG" --notes "$RELEASE_NOTES" --latest
+          fi
+
+  build-macos:
+    needs: create-release
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build macOS DMG
+        run: npx tauri build --bundles dmg
+
+      - name: Upload DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          DMG_PATH=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name "*.dmg" | head -n 1)
+          if [ -z "$DMG_PATH" ]; then
+            echo "Error: No .dmg found in src-tauri/target/release/bundle/dmg" >&2
+            exit 1
+          fi
+          cp "$DMG_PATH" QuixPosKassenbuch-macos.dmg
+          gh release upload "$TAG" QuixPosKassenbuch-macos.dmg --repo "${{ github.repository }}" --clobber
+
+  build-windows:
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows NSIS installer (.exe)
+        run: npx tauri build --bundles nsis
+
+      - name: Upload EXE to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          $exe = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "No .exe installer found in src-tauri/target/release/bundle/nsis"
+            exit 1
+          }
+          Copy-Item $exe.FullName -Destination "QuixPosKassenbuch-windows-x64.exe" -Force
+          gh release upload "$env:TAG" "QuixPosKassenbuch-windows-x64.exe" --repo "${{ github.repository }}" --clobber
