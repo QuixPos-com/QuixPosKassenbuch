@@ -1,6 +1,8 @@
 # QuixPosKassenbuch
 
-A Tauri v2 desktop application for connecting to a **read-only QuixPOS S3 backup bucket** via QR code, browsing all archived business transactions (`receipt`, `retoure`, `storno`, `invoice`, `deposit`, `withdrawal`, `reconciliation`, `settings`), and rendering receipts & daily reconciliations as **copyable 48-column monospaced text**.
+[![Release QuixPosKassenbuch](https://github.com/QuixPos-com/QuixPosKassenbuch/actions/workflows/release.yml/badge.svg)](https://github.com/QuixPos-com/QuixPosKassenbuch/actions/workflows/release.yml)
+
+A desktop application for connecting to a **read-only QuixPOS S3 backup bucket**, browsing all archived business transaction.
 
 ## Download (Current Release)
 
@@ -22,9 +24,8 @@ You can test **QuixPosKassenbuch** right away using this **read-only** demo S3 b
   ```json
   {"bucket":"<bucket>","region":"<region>","role":"read-only","accessKeyId":"<key>","secretAccessKey":"<secret>"}
   ```
-- **Native Rust SigV4 S3 Client**: Lists (`ListObjectsV2` with pagination) and fetches (`GetObject`) directly from S3 via Tauri IPC without browser CORS issues.
-- **Copyable Monospaced Receipt Renderer**: Renders receipts and daily reconciliations (`Tagesabschluss`) in authentic 48-column QuixPOS layout using the latest archived `settings_*.txt` snapshot (company, branch, address, tax ID, custom templates) with one-click **Copy Receipt**, **Save .txt**, and **Print**.
-- **KassenSichV TSE & Raw JSON Inspection**: Displays transaction numbers, signature counters, TSS serials, DSFinV-K QR payloads, line items, SumUp card payment details, searchable settings (with secret masking), and raw JSON.
+- **Native Rust SigV4 S3 Client**
+- **KassenSichV TSE & Raw Data Inspection**: Displays transaction numbers, signature counters, TSS serials, DSFinV-K QR payloads, line items, SumUp card payment details.
 
 ## Screenshots
 
@@ -39,32 +40,3 @@ You can test **QuixPosKassenbuch** right away using this **read-only** demo S3 b
 
 ### 4. Archived Settings Inspector
 ![Settings Inspector](docs/screenshots/04-settings-inspector.png)
-
-## Development
-
-```bash
-npm install
-npm run tauri dev
-```
-
-## Production Build
-
-```bash
-npm run tauri build
-```
-
-## Creating a New Release
-
-Tag and push a new version (`v1`, `v2`, etc.) — GitHub Actions automatically builds the macOS `.dmg` and Windows `.exe` and publishes them to the release so the **Current Release** download links above stay up to date:
-
-```bash
-git tag v2
-git push origin v2
-```
-
-## Regenerating README Screenshots
-
-```bash
-npm run build
-node scripts/generate-screenshots.mjs
-```
