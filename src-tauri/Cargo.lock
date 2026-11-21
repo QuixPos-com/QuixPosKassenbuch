@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "quixpos-kassenbuch"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "hex",
  "hmac",
