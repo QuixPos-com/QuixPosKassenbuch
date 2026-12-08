@@ -1,6 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountingExportModal } from './components/AccountingExportModal';
+import { PinSetupModal, PinUnlockStage } from './components/PinVault';
 import { QrScannerModal } from './components/QrScannerModal';
 import { ReceiptDetailView } from './components/ReceiptDetailView';
+import { StatisticsDashboard } from './components/StatisticsDashboard';
+import type { ExportFormat } from './export/accountingExport';
+import {
+  decryptCredentialsWithPin,
+  loadLegacyPlaintextCredentials,
+  loadStoredVault,
+  saveCredentialsToVault,
+  wipeStoredCredentials,
+  type EncryptedCredentialVault,
+} from './credentialVault';
+import {
+  cacheSingleDocument,
+  getBucketCacheStats,
+  getCachedDocument,
+  getDatabase,
+  loadCachedCatalog,
+  loadLatestCachedSettings,
+  loadReceiptSummaryMap,
+  syncBucketToLocalDb,
+  upsertS3Catalog,
+  type BucketCacheStats,
+  type DbInfo,
+  type ReceiptListSummary,
+  type SyncProgress,
+} from './db';
 import { classifyKeyCategory, parseBackupDocument } from './qrParser';
 import { getS3Object, listS3Objects } from './s3Api';
 import type {
@@ -12,9 +39,9 @@ import type {
   UiLocale,
 } from './types';
 
-const STORAGE_CREDS_KEY = 'quixpos_kassenbuch_s3_creds_v1';
 const STORAGE_LOCALE_KEY = 'quixpos_kassenbuch_locale_v1';
 
+type MainTab = 'documents' | 'statistics';
 type CategoryFilter = 'all' | BackupCategory;
 
 const CATEGORY_ORDER: CategoryFilter[] = [
@@ -56,21 +83,6 @@ function categoryLabel(cat: CategoryFilter, locale: UiLocale): string {
   }
 }
 
-function loadSavedCredentials(): S3QrCredentials | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_CREDS_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as S3QrCredentials;
-    if (parsed?.bucket && parsed?.region && parsed?.accessKeyId && parsed?.secretAccessKey) {
-      return parsed;
-    }
-    return null;
-  } catch (err) {
-    console.error('[QuixPosKassenbuch] Failed to read saved credentials:', err);
-    return null;
-  }
-}
-
 function loadSavedLocale(): UiLocale {
   try {
     const val = localStorage.getItem(STORAGE_LOCALE_KEY);
@@ -97,7 +109,14 @@ function formatSize(bytes: number): string {
 
 export const App: React.FC = () => {
   const [locale, setLocale] = useState<UiLocale>(loadSavedLocale);
-  const [credentials, setCredentials] = useState<S3QrCredentials | null>(loadSavedCredentials);
+  const [storedVault, setStoredVault] = useState<EncryptedCredentialVault | null>(loadStoredVault);
+  const [credentials, setCredentials] = useState<S3QrCredentials | null>(null);
+  const [pendingPinCreds, setPendingPinCreds] = useState<S3QrCredentials | null>(() =>
+    loadStoredVault() ? null : loadLegacyPlaintextCredentials(),
+  );
+  const [isLegacyMigration, setIsLegacyMigration] = useState<boolean>(
+    () => !loadStoredVault() && loadLegacyPlaintextCredentials() !== null,
+  );
   const [effectiveRegion, setEffectiveRegion] = useState<string | null>(null);
   const [bucketPrefix, setBucketPrefix] = useState<string>('');
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -116,10 +135,56 @@ export const App: React.FC = () => {
   const [objectError, setObjectError] = useState<string | null>(null);
   const [latestSettings, setLatestSettings] = useState<SettingsBackupDoc | null>(null);
 
+  const [dbInfo, setDbInfo] = useState<DbInfo | null>(null);
+  const [cacheStats, setCacheStats] = useState<BucketCacheStats | null>(null);
+  const [cacheVersion, setCacheVersion] = useState(0);
+  const [mainTab, setMainTab] = useState<MainTab>('documents');
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportInitialFormat, setExportInitialFormat] = useState<ExportFormat>('datev');
+  const [receiptSummaries, setReceiptSummaries] = useState<Record<string, ReceiptListSummary>>({});
+  const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
+  const [isSyncing, setIsSyncing] = useState(false);
+
   const docCacheRef = useRef(docCache);
   docCacheRef.current = docCache;
+  const objectsRef = useRef(objects);
+  objectsRef.current = objects;
+  const syncAbortRef = useRef<AbortController | null>(null);
 
   const de = locale === 'de';
+
+  useEffect(() => {
+    let mounted = true;
+    getDatabase()
+      .then(({ info }) => {
+        if (!mounted) return;
+        setDbInfo(info);
+        if (info.warning) {
+          setBannerWarning((prev) => prev ?? info.warning ?? null);
+        }
+      })
+      .catch((err) => {
+        console.error('[QuixPosKassenbuch/db] Failed to initialize SQLite:', err);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const refreshDbSummaries = useCallback(async (bucket: string) => {
+    try {
+      const { db } = await getDatabase();
+      const [stats, summaries] = await Promise.all([
+        getBucketCacheStats(db, bucket),
+        loadReceiptSummaryMap(db, bucket),
+      ]);
+      setCacheStats(stats);
+      setReceiptSummaries(summaries);
+      setCacheVersion((v) => v + 1);
+    } catch (err) {
+      console.error('[QuixPosKassenbuch/db] Failed refreshing DB summaries:', err);
+    }
+  }, []);
 
   const toggleLocale = () => {
     const next: UiLocale = locale === 'de' ? 'en' : 'de';
@@ -136,23 +201,82 @@ export const App: React.FC = () => {
       const existing = docCacheRef.current[key];
       if (existing) return existing;
 
+      // 1. Check local SQLite cache first before hitting S3
+      try {
+        const { db } = await getDatabase();
+        const cached = await getCachedDocument(db, creds.bucket, key);
+        if (cached) {
+          setDocCache((prev) => ({ ...prev, [key]: cached }));
+          return cached;
+        }
+      } catch (err) {
+        console.warn('[QuixPosKassenbuch/db] Cache lookup failed, falling back to S3:', err);
+      }
+
+      // 2. Cache miss -> download from S3, then persist raw file + summary rows into SQLite
       const res = await getS3Object(creds, key);
-      const parsed = parseBackupDocument(res.content);
+      const summary = objectsRef.current.find((o) => o.key === key);
+      let parsed: ParsedBackupDoc;
+      try {
+        const { db } = await getDatabase();
+        parsed = await cacheSingleDocument(db, {
+          bucket: creds.bucket,
+          key,
+          rawContent: res.content,
+          contentType: res.contentType,
+          size: res.size || summary?.size,
+          lastModified: summary?.lastModified,
+          etag: summary?.etag,
+        });
+        void refreshDbSummaries(creds.bucket);
+      } catch (err) {
+        console.warn('[QuixPosKassenbuch/db] Failed writing downloaded object to SQLite:', err);
+        parsed = parseBackupDocument(res.content);
+      }
+
       setDocCache((prev) => ({ ...prev, [key]: parsed }));
       return parsed;
     },
-    [],
+    [refreshDbSummaries],
   );
 
   const refreshBucket = useCallback(
     async (creds: S3QrCredentials) => {
       setLoadingList(true);
       setListError(null);
+
+      // Hydrate immediately from local SQLite cache if available
+      try {
+        const { db } = await getDatabase();
+        const [cachedCatalog, cachedSettings] = await Promise.all([
+          loadCachedCatalog(db, creds.bucket),
+          loadLatestCachedSettings(db, creds.bucket),
+        ]);
+        if (cachedCatalog.length > 0) {
+          setObjects(cachedCatalog);
+        }
+        if (cachedSettings) {
+          setLatestSettings(cachedSettings);
+        }
+        void refreshDbSummaries(creds.bucket);
+      } catch (err) {
+        console.warn('[QuixPosKassenbuch/db] Failed reading local catalog cache:', err);
+      }
+
       try {
         const res = await listS3Objects(creds);
         setObjects(res.objects);
         setEffectiveRegion(res.effectiveRegion);
         setBucketPrefix(res.prefix);
+
+        // Persist S3 catalog metadata into SQLite
+        try {
+          const { db } = await getDatabase();
+          await upsertS3Catalog(db, creds.bucket, res.objects);
+          void refreshDbSummaries(creds.bucket);
+        } catch (err) {
+          console.warn('[QuixPosKassenbuch/db] Failed persisting S3 catalog:', err);
+        }
 
         // Automatically select the first receipt/reconciliation (or first object)
         setSelectedKey((prev) => {
@@ -165,15 +289,13 @@ export const App: React.FC = () => {
           return preferred?.key ?? null;
         });
 
-        // Preload latest settings snapshot in the background so receipt rendering has company/address/templates
+        // Preload latest settings snapshot (from SQLite cache or S3) so receipt rendering has templates
         const newestSettingsObj = res.objects.find(
           (o) => classifyKeyCategory(o.key) === 'settings',
         );
         if (newestSettingsObj) {
-          getS3Object(creds, newestSettingsObj.key)
-            .then((obj) => {
-              const parsed = parseBackupDocument(obj.content);
-              setDocCache((prev) => ({ ...prev, [newestSettingsObj.key]: parsed }));
+          fetchObjectContent(creds, newestSettingsObj.key)
+            .then((parsed) => {
               if (parsed.kind === 'settings') {
                 setLatestSettings(parsed.doc);
               }
@@ -195,17 +317,38 @@ export const App: React.FC = () => {
         setLoadingList(false);
       }
     },
-    [],
+    [fetchObjectContent, refreshDbSummaries],
   );
 
-  // Initial load if credentials were stored
-  useEffect(() => {
-    if (credentials) {
-      void refreshBucket(credentials).catch(() => {
-        // already logged & surfaced in listError
+  const handleSyncAll = useCallback(async () => {
+    if (!credentials || isSyncing) return;
+    const controller = new AbortController();
+    syncAbortRef.current = controller;
+    setIsSyncing(true);
+    try {
+      const { db } = await getDatabase();
+      await syncBucketToLocalDb(db, credentials, {
+        signal: controller.signal,
+        onProgress: (p) => setSyncProgress(p),
       });
+      await refreshDbSummaries(credentials.bucket);
+      const cachedSettings = await loadLatestCachedSettings(db, credentials.bucket);
+      if (cachedSettings) {
+        setLatestSettings(cachedSettings);
+      }
+    } catch (err) {
+      console.error('[QuixPosKassenbuch/sync] Bucket sync failed:', err);
+      setBannerWarning(
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      syncAbortRef.current = null;
+      setIsSyncing(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [credentials, isSyncing, refreshDbSummaries]);
+
+  const handleCancelSync = useCallback(() => {
+    syncAbortRef.current?.abort();
   }, []);
 
   // Load selected object content on demand
@@ -243,24 +386,16 @@ export const App: React.FC = () => {
     };
   }, [credentials, selectedKey, fetchObjectContent]);
 
-  const handleConnect = async (creds: S3QrCredentials, warning?: string) => {
-    setDocCache({});
-    setLatestSettings(null);
-    setSelectedKey(null);
-    setBannerWarning(warning ?? null);
-
-    // Verify S3 access immediately before persisting credentials
-    await refreshBucket(creds);
-
-    setCredentials(creds);
-    try {
-      localStorage.setItem(STORAGE_CREDS_KEY, JSON.stringify(creds));
-    } catch (err) {
-      console.error('[QuixPosKassenbuch] Failed to persist credentials:', err);
-    }
-  };
-
-  const handleDisconnect = () => {
+  const clearSessionState = useCallback(() => {
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
+    setIsSyncing(false);
+    setSyncProgress(null);
+    setCacheStats(null);
+    setCacheVersion(0);
+    setMainTab('documents');
+    setExportModalOpen(false);
+    setReceiptSummaries({});
     setCredentials(null);
     setEffectiveRegion(null);
     setBucketPrefix('');
@@ -271,11 +406,69 @@ export const App: React.FC = () => {
     setListError(null);
     setObjectError(null);
     setBannerWarning(null);
-    try {
-      localStorage.removeItem(STORAGE_CREDS_KEY);
-    } catch (err) {
-      console.error('[QuixPosKassenbuch] Failed to clear credentials:', err);
+    setScannerOpen(false);
+  }, []);
+
+  const handleConnect = async (creds: S3QrCredentials, warning?: string) => {
+    setDocCache({});
+    setLatestSettings(null);
+    setSelectedKey(null);
+    setBannerWarning(warning ?? null);
+
+    // Verify S3 access immediately before asking for a PIN to persist credentials
+    await refreshBucket(creds);
+
+    setCredentials(creds);
+    setIsLegacyMigration(false);
+    setPendingPinCreds(creds);
+  };
+
+  const handleSavePin = async (pin: string) => {
+    if (!pendingPinCreds) return;
+    const targetCreds = pendingPinCreds;
+    const vault = await saveCredentialsToVault(targetCreds, pin);
+    setStoredVault(vault);
+    setPendingPinCreds(null);
+    const wasMigration = isLegacyMigration;
+    setIsLegacyMigration(false);
+
+    if (wasMigration) {
+      setCredentials(targetCreds);
+      void refreshBucket(targetCreds).catch(() => {
+        // already logged & surfaced in listError
+      });
     }
+  };
+
+  const handleSkipOrWipePin = () => {
+    // Never leave unencrypted or mismatched credentials persisted in localStorage
+    wipeStoredCredentials();
+    setStoredVault(null);
+    setPendingPinCreds(null);
+    setIsLegacyMigration(false);
+  };
+
+  const handleUnlock = async (pin: string) => {
+    if (!storedVault) {
+      throw new Error('No stored credential vault found.');
+    }
+    const creds = await decryptCredentialsWithPin(storedVault, pin);
+    setCredentials(creds);
+    void refreshBucket(creds).catch(() => {
+      // already logged & surfaced in listError
+    });
+  };
+
+  const handleLock = () => {
+    clearSessionState();
+  };
+
+  const handleDisconnect = () => {
+    wipeStoredCredentials();
+    setStoredVault(null);
+    setPendingPinCreds(null);
+    setIsLegacyMigration(false);
+    clearSessionState();
   };
 
   const countsByCategory = useMemo(() => {
@@ -311,6 +504,15 @@ export const App: React.FC = () => {
       ) {
         return true;
       }
+      const dbSummary = receiptSummaries[obj.key];
+      if (dbSummary) {
+        if (
+          String(dbSummary.receipt_id ?? '').toLowerCase().includes(needle) ||
+          String(dbSummary.payment_method ?? '').toLowerCase().includes(needle)
+        ) {
+          return true;
+        }
+      }
       const cached = docCache[obj.key];
       if (cached?.kind === 'receipt') {
         const r = cached.doc.receipt;
@@ -323,7 +525,7 @@ export const App: React.FC = () => {
       }
       return false;
     });
-  }, [objects, categoryFilter, searchQuery, docCache]);
+  }, [objects, categoryFilter, searchQuery, docCache, receiptSummaries]);
 
   const selectedSummary = useMemo(
     () => objects.find((o) => o.key === selectedKey) ?? null,
@@ -340,23 +542,64 @@ export const App: React.FC = () => {
             <div className="brand-sub">
               {credentials
                 ? `s3://${credentials.bucket}/${bucketPrefix} (${effectiveRegion || credentials.region})`
-                : de
-                  ? 'S3 Beleg- & Kassenbuch-Archiv'
-                  : 'S3 Receipt & Cashbook Archive'}
+                : storedVault
+                  ? de
+                    ? 'Gesperrt (PIN erforderlich)'
+                    : 'Locked (PIN required)'
+                  : de
+                    ? 'S3 Beleg- & Kassenbuch-Archiv'
+                    : 'S3 Receipt & Cashbook Archive'}
             </div>
           </div>
         </div>
 
         <div className="topbar-actions">
+          {dbInfo && (
+            <span
+              className="status-pill db-pill"
+              title={`${dbInfo.engine} (SQLite ${dbInfo.sqliteVersion}) · ${dbInfo.location}`}
+            >
+              SQLite {dbInfo.sqliteVersion} ·{' '}
+              {dbInfo.persistence === 'file'
+                ? 'Native'
+                : dbInfo.persistence === 'opfs-sahpool'
+                  ? 'OPFS'
+                  : 'RAM'}
+            </span>
+          )}
           {credentials && (
             <>
               <span className="status-pill connected">
                 <span className="dot" />
-                {objects.length} {de ? 'Dateien' : 'Files'}
+                {cacheStats
+                  ? `${cacheStats.cachedObjects}/${objects.length} ${de ? 'gecacht' : 'cached'}`
+                  : `${objects.length} ${de ? 'Dateien' : 'Files'}`}
               </span>
+              {isSyncing ? (
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleCancelSync}
+                >
+                  {de ? 'Sync stoppen' : 'Stop Sync'}
+                  {syncProgress && syncProgress.total > 0
+                    ? ` (${syncProgress.completed}/${syncProgress.total})`
+                    : ''}
+                </button>
+              ) : (
+                objects.length > 0 &&
+                (!cacheStats || cacheStats.cachedObjects < objects.length) && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    disabled={loadingList}
+                    onClick={() => void handleSyncAll()}
+                  >
+                    {de ? 'Alle lokal cachen' : 'Cache All Locally'}
+                  </button>
+                )
+              )}
               <button
                 className="btn btn-secondary btn-sm"
-                disabled={loadingList}
+                disabled={loadingList || isSyncing}
                 onClick={() => void refreshBucket(credentials).catch(() => {})}
               >
                 {loadingList
@@ -369,18 +612,28 @@ export const App: React.FC = () => {
               </button>
             </>
           )}
-          <button
-            className="btn btn-primary btn-sm"
-            onClick={() => setScannerOpen(true)}
-          >
-            {credentials
-              ? de
-                ? 'QR wechseln'
-                : 'Switch QR'
-              : de
-                ? 'QR-Code scannen'
-                : 'Scan QR Code'}
-          </button>
+          {(credentials || !storedVault) && (
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => setScannerOpen(true)}
+            >
+              {credentials
+                ? de
+                  ? 'QR wechseln'
+                  : 'Switch QR'
+                : de
+                  ? 'QR-Code scannen'
+                  : 'Scan QR Code'}
+            </button>
+          )}
+          {credentials && storedVault && (
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={handleLock}
+            >
+              {de ? 'Sperren' : 'Lock'}
+            </button>
+          )}
           {credentials && (
             <button
               className="btn btn-ghost btn-sm"
@@ -408,7 +661,14 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {!credentials ? (
+      {!credentials && storedVault ? (
+        <PinUnlockStage
+          locale={locale}
+          vaultCreatedAt={storedVault.createdAt}
+          onUnlock={handleUnlock}
+          onWipeData={handleDisconnect}
+        />
+      ) : !credentials ? (
         <main className="welcome-stage">
           <div className="welcome-card">
             <div className="welcome-icon">📷</div>
@@ -433,7 +693,70 @@ export const App: React.FC = () => {
           </div>
         </main>
       ) : (
-        <main className="workspace">
+        <>
+          <nav className="main-nav-bar" aria-label={de ? 'Hauptansichten' : 'Main views'}>
+            <div className="main-nav-tabs">
+              <button
+                className={`main-nav-tab ${mainTab === 'documents' ? 'active' : ''}`}
+                onClick={() => setMainTab('documents')}
+              >
+                {de ? 'Belege & Tagesabschlüsse' : 'Receipts & Z-Reports'}
+                <span className="main-nav-count">{objects.length}</span>
+              </button>
+              <button
+                className={`main-nav-tab ${mainTab === 'statistics' ? 'active' : ''}`}
+                onClick={() => setMainTab('statistics')}
+              >
+                {de ? 'Statistiken & Kassenbuch' : 'Statistics & Cashbook'}
+                {cacheStats && cacheStats.zReportCount > 0 && (
+                  <span className="main-nav-count">{cacheStats.zReportCount} Z</span>
+                )}
+              </button>
+            </div>
+            <div className="main-nav-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => {
+                  setExportInitialFormat('lexware');
+                  setExportModalOpen(true);
+                }}
+              >
+                Lexware Export
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                onClick={() => {
+                  setExportInitialFormat('datev');
+                  setExportModalOpen(true);
+                }}
+              >
+                DATEV Export
+              </button>
+            </div>
+          </nav>
+
+          {mainTab === 'statistics' ? (
+            <StatisticsDashboard
+              bucket={credentials.bucket}
+              cacheVersion={cacheVersion}
+              locale={locale}
+              isSyncing={isSyncing}
+              syncProgress={syncProgress}
+              onSyncAll={() => void handleSyncAll()}
+              onCancelSync={handleCancelSync}
+              onOpenExport={(fmt) => {
+                setExportInitialFormat(fmt);
+                setExportModalOpen(true);
+              }}
+              onOpenObject={(key) => {
+                setSelectedKey(key);
+                setMainTab('documents');
+              }}
+            />
+          ) : (
+            <main className="workspace">
           <aside className="sidebar">
             <div className="sidebar-controls">
               <input
@@ -487,10 +810,19 @@ export const App: React.FC = () => {
                 const cat = classifyKeyCategory(obj.key);
                 const filename = obj.key.split('/').pop() || obj.key;
                 const cached = docCache[obj.key];
-                const totalLabel =
+                const dbSummary = receiptSummaries[obj.key];
+                const totalValue =
                   cached?.kind === 'receipt' && cached.doc.receipt?.total !== undefined
-                    ? `${Number(cached.doc.receipt.total).toFixed(2)} ${cached.doc.receipt.currency || 'EUR'}`
-                    : null;
+                    ? Number(cached.doc.receipt.total)
+                    : dbSummary?.total !== null && dbSummary?.total !== undefined
+                      ? Number(dbSummary.total)
+                      : null;
+                const currencyValue =
+                  (cached?.kind === 'receipt' ? cached.doc.receipt?.currency : null) ||
+                  dbSummary?.currency ||
+                  'EUR';
+                const totalLabel =
+                  totalValue !== null ? `${totalValue.toFixed(2)} ${currencyValue}` : null;
                 const isSelected = obj.key === selectedKey;
 
                 return (
@@ -508,7 +840,7 @@ export const App: React.FC = () => {
                       </span>
                     </div>
                     <div className="object-key" title={obj.key}>
-                      {filename}
+                      {dbSummary?.receipt_id ? `${dbSummary.receipt_id} · ${filename}` : filename}
                     </div>
                     <div className="object-row-bottom">
                       <span>{formatSize(obj.size)}</span>
@@ -523,6 +855,8 @@ export const App: React.FC = () => {
           <section className="content-area">
             {selectedSummary ? (
               <ReceiptDetailView
+                bucket={credentials.bucket}
+                cacheVersion={cacheVersion}
                 objectSummary={selectedSummary}
                 parsedDoc={docCache[selectedSummary.key] ?? null}
                 loadingContent={loadingObjectKey === selectedSummary.key}
@@ -541,6 +875,8 @@ export const App: React.FC = () => {
             )}
           </section>
         </main>
+          )}
+        </>
       )}
 
       <QrScannerModal
@@ -550,6 +886,30 @@ export const App: React.FC = () => {
         onClose={() => setScannerOpen(false)}
         onConnect={handleConnect}
       />
+
+      <PinSetupModal
+        open={pendingPinCreds !== null}
+        locale={locale}
+        bucketLabel={pendingPinCreds ? `s3://${pendingPinCreds.bucket}` : ''}
+        isMigration={isLegacyMigration}
+        onSaveWithPin={handleSavePin}
+        onSkipOrWipe={handleSkipOrWipePin}
+      />
+
+      {credentials && (
+        <AccountingExportModal
+          open={exportModalOpen}
+          bucket={credentials.bucket}
+          cacheVersion={cacheVersion}
+          cacheStats={cacheStats}
+          totalObjects={objects.length}
+          initialFormat={exportInitialFormat}
+          locale={locale}
+          isSyncing={isSyncing}
+          onSyncAll={() => void handleSyncAll()}
+          onClose={() => setExportModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

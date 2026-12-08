@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { getDatabase, loadReconciliationCrossCheck } from '../db';
 import {
   computeReceiptLineTotal,
   getLineQty,
@@ -7,6 +8,11 @@ import {
   renderReconciliationFromBackup,
   renderStandaloneReceiptRecord,
 } from '../receiptRenderer';
+import {
+  runReconciliationSanityChecks,
+  type DbReconciliationCrossCheck,
+  type SanityStatus,
+} from '../reconciliationChecks';
 import type {
   ParsedBackupDoc,
   ReceiptRecord,
@@ -20,6 +26,8 @@ import type {
 type DetailTab = 'preview' | 'raw';
 
 interface ReceiptDetailViewProps {
+  bucket: string;
+  cacheVersion?: number;
   objectSummary: S3ObjectSummary;
   parsedDoc: ParsedBackupDoc | null;
   loadingContent: boolean;
@@ -78,6 +86,8 @@ function escapeHtml(text: string): string {
 }
 
 export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
+  bucket,
+  cacheVersion = 0,
   objectSummary,
   parsedDoc,
   loadingContent,
@@ -90,6 +100,7 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
   const [settingsSearch, setSettingsSearch] = useState('');
   const [revealSecrets, setRevealSecrets] = useState(false);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
+  const [dbCrossCheck, setDbCrossCheck] = useState<DbReconciliationCrossCheck | null>(null);
 
   // For reconciliations: clicking a linked receipt renders that receipt as monospaced text
   const [linkedReceipt, setLinkedReceipt] = useState<ReceiptRecord | null>(null);
@@ -103,6 +114,61 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
     setLinkedDevice(undefined);
     setSettingsSearch('');
   }, [objectSummary.key]);
+
+  useEffect(() => {
+    if (parsedDoc?.kind !== 'reconciliation') {
+      setDbCrossCheck(null);
+      return;
+    }
+    const rep = (parsedDoc.doc.report ?? {}) as Record<string, unknown>;
+    const recMeta = (rep.reconciliation ?? parsedDoc.doc.reconciliation ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const recId = Number(recMeta.id);
+    if (!Number.isFinite(recId)) {
+      setDbCrossCheck(null);
+      return;
+    }
+    const prevRec = (rep.previousReconciliation ?? null) as Record<string, unknown> | null;
+    const prevRecId =
+      prevRec && prevRec.id !== null && prevRec.id !== undefined && Number.isFinite(Number(prevRec.id))
+        ? Number(prevRec.id)
+        : null;
+
+    let cancelled = false;
+    getDatabase()
+      .then(({ db }) => loadReconciliationCrossCheck(db, bucket, recId, prevRecId))
+      .then((res) => {
+        if (!cancelled) setDbCrossCheck(res);
+      })
+      .catch((err) => {
+        console.warn('[QuixPosKassenbuch/ReceiptDetailView] SQLite cross-check failed:', err);
+        if (!cancelled) setDbCrossCheck(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [bucket, cacheVersion, parsedDoc]);
+
+  const sanityReport = useMemo(() => {
+    if (parsedDoc?.kind !== 'reconciliation') return null;
+    return runReconciliationSanityChecks(parsedDoc.doc, locale, dbCrossCheck);
+  }, [parsedDoc, locale, dbCrossCheck]);
+
+  const statusIcon = (status: SanityStatus): string => {
+    switch (status) {
+      case 'pass':
+        return '✓';
+      case 'warn':
+        return '!';
+      case 'fail':
+        return '✕';
+      case 'info':
+        return 'i';
+    }
+  };
 
   const { rendered, renderError } = useMemo<{
     rendered: RenderedReceiptText | null;
@@ -601,6 +667,41 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                 </div>
 
                 <div className="info-column">
+                  {sanityReport && (
+                    <section className="info-card sanity-card">
+                      <div className="card-header-row">
+                        <h3>{de ? 'Plausibilitätsprüfungen' : 'Sanity Checks'}</h3>
+                        <span className={`sanity-pill sanity-${sanityReport.overallStatus}`}>
+                          {sanityReport.overallStatus === 'pass'
+                            ? de
+                              ? `Alle OK (${sanityReport.passedCount})`
+                              : `All Passed (${sanityReport.passedCount})`
+                            : sanityReport.overallStatus === 'warn'
+                              ? de
+                                ? `${sanityReport.warnCount} Hinweis(e)`
+                                : `${sanityReport.warnCount} Warning(s)`
+                              : de
+                                ? `${sanityReport.failCount} Abweichung(en)`
+                                : `${sanityReport.failCount} Issue(s)`}
+                        </span>
+                      </div>
+                      <ul className="sanity-list">
+                        {sanityReport.checks.map((check) => (
+                          <li key={check.id} className={`sanity-row sanity-${check.status}`}>
+                            <span className={`sanity-icon sanity-${check.status}`} aria-hidden="true">
+                              {statusIcon(check.status)}
+                            </span>
+                            <div className="sanity-text">
+                              <div className="sanity-label">{check.label}</div>
+                              <div className="sanity-summary">{check.summary}</div>
+                              {check.detail && <div className="sanity-detail">{check.detail}</div>}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+
                   <section className="info-card">
                     <h3>{de ? 'Tagesabschluss-Übersicht' : 'Reconciliation Summary'}</h3>
                     <dl className="kv-grid">
