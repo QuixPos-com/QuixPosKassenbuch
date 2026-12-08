@@ -91,6 +91,16 @@ export const PinSetupModal: React.FC<PinSetupModalProps> = ({
         </div>
 
         <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+          <input
+            type="text"
+            name="username"
+            autoComplete="username"
+            value={bucketLabel || 'quixpos-kassenbuch'}
+            readOnly
+            hidden
+            aria-hidden="true"
+            tabIndex={-1}
+          />
           <div className="pin-bucket-badge">
             <span className="pin-bucket-label">Bucket</span>
             <code className="mono">{bucketLabel}</code>
@@ -235,6 +245,16 @@ export const PinUnlockStage: React.FC<PinUnlockStageProps> = ({
         </p>
 
         <form className="unlock-form" onSubmit={(e) => void handleSubmit(e)}>
+          <input
+            type="text"
+            name="username"
+            autoComplete="username"
+            value="quixpos-kassenbuch"
+            readOnly
+            hidden
+            aria-hidden="true"
+            tabIndex={-1}
+          />
           <input
             ref={inputRef}
             type="password"
