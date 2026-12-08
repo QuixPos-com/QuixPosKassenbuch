@@ -29,7 +29,7 @@ import {
   type SyncProgress,
 } from './db';
 import { classifyKeyCategory, parseBackupDocument } from './qrParser';
-import { getS3Object, listS3Objects } from './s3Api';
+import { getS3Object, hasTauriIpc, listS3Objects } from './s3Api';
 import type {
   BackupCategory,
   ParsedBackupDoc,
@@ -40,6 +40,11 @@ import type {
 } from './types';
 
 const STORAGE_LOCALE_KEY = 'quixpos_kassenbuch_locale_v1';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
 
 type MainTab = 'documents' | 'statistics';
 type CategoryFilter = 'all' | BackupCategory;
@@ -144,6 +149,8 @@ export const App: React.FC = () => {
   const [receiptSummaries, setReceiptSummaries] = useState<Record<string, ReceiptListSummary>>({});
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] =
+    useState<BeforeInstallPromptEvent | null>(null);
 
   const docCacheRef = useRef(docCache);
   docCacheRef.current = docCache;
@@ -170,6 +177,35 @@ export const App: React.FC = () => {
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (hasTauriIpc()) return;
+    const handleBeforeInstall = (event: Event) => {
+      event.preventDefault();
+      setInstallPromptEvent(event as BeforeInstallPromptEvent);
+    };
+    const handleAppInstalled = () => {
+      setInstallPromptEvent(null);
+    };
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleAppInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = useCallback(async () => {
+    if (!installPromptEvent) return;
+    try {
+      await installPromptEvent.prompt();
+      await installPromptEvent.userChoice;
+    } catch (err) {
+      console.warn('[QuixPosKassenbuch/pwa] Install prompt dismissed or failed:', err);
+    } finally {
+      setInstallPromptEvent(null);
+    }
+  }, [installPromptEvent]);
 
   const refreshDbSummaries = useCallback(async (bucket: string) => {
     try {
@@ -554,6 +590,15 @@ export const App: React.FC = () => {
         </div>
 
         <div className="topbar-actions">
+          {installPromptEvent && (
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => void handleInstallPwa()}
+              title={de ? 'Als App installieren (PWA)' : 'Install as App (PWA)'}
+            >
+              {de ? 'App installieren' : 'Install App'}
+            </button>
+          )}
           {dbInfo && (
             <span
               className="status-pill db-pill"
