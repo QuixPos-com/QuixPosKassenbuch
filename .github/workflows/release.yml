@@ -7,51 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v1)'
+        description: 'Release tag to build and publish (e.g. v3.0.1)'
         required: true
-        default: 'v1'
+        default: 'v3.0.1'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  create-release:
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-    steps:
-      - name: Resolve release tag
-        id: resolve
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.resolve.outputs.tag }}
-          RELEASE_NOTES: |
-            ## QuixPosKassenbuch
-
-            Read-only S3 backup & Kassenbuch viewer for QuixPOS receipts, returns, cancellations, daily reconciliations, and settings snapshots — with QR code onboarding and copyable 48-column monospaced receipt rendering.
-
-            ### Downloads
-            - **Windows (x64):** `QuixPosKassenbuch-windows-x64.exe`
-            - **macOS (Apple Silicon):** `QuixPosKassenbuch-macos.dmg`
-        run: |
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "${{ github.repository }}" --title "QuixPosKassenbuch $TAG" --notes "$RELEASE_NOTES" --draft=false --prerelease=false
-          else
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "QuixPosKassenbuch $TAG" --notes "$RELEASE_NOTES" --latest
-          fi
-
   build-macos:
-    needs: create-release
     runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -76,22 +45,35 @@ jobs:
       - name: Build macOS DMG
         run: npx tauri build --bundles dmg
 
-      - name: Upload DMG to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.create-release.outputs.tag }}
+      - name: Stage macOS DMG artifact
         run: |
+          mkdir -p release-assets
           DMG_PATH=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name "*.dmg" | head -n 1)
           if [ -z "$DMG_PATH" ]; then
             echo "Error: No .dmg found in src-tauri/target/release/bundle/dmg" >&2
             exit 1
           fi
-          cp "$DMG_PATH" QuixPosKassenbuch-macos.dmg
-          gh release upload "$TAG" QuixPosKassenbuch-macos.dmg --repo "${{ github.repository }}" --clobber
+          cp "$DMG_PATH" release-assets/QuixPosKassenbuch-macos.dmg
+
+      - name: Attest macOS DMG build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/QuixPosKassenbuch-macos.dmg
+
+      - name: Upload macOS DMG workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: release-assets/QuixPosKassenbuch-macos.dmg
+          if-no-files-found: error
+          retention-days: 7
 
   build-windows:
-    needs: create-release
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -116,16 +98,106 @@ jobs:
       - name: Build Windows NSIS installer (.exe)
         run: npx tauri build --bundles nsis
 
-      - name: Upload EXE to GitHub Release
+      - name: Stage Windows EXE artifact
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.create-release.outputs.tag }}
         run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $exe = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*.exe" | Select-Object -First 1
           if (-not $exe) {
             Write-Error "No .exe installer found in src-tauri/target/release/bundle/nsis"
             exit 1
           }
-          Copy-Item $exe.FullName -Destination "QuixPosKassenbuch-windows-x64.exe" -Force
-          gh release upload "$env:TAG" "QuixPosKassenbuch-windows-x64.exe" --repo "${{ github.repository }}" --clobber
+          Copy-Item $exe.FullName -Destination "release-assets/QuixPosKassenbuch-windows-x64.exe" -Force
+
+      - name: Attest Windows EXE build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/QuixPosKassenbuch-windows-x64.exe
+
+      - name: Upload Windows EXE workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: release-assets/QuixPosKassenbuch-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download built installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-assets
+          ls -lh
+          sha256sum QuixPosKassenbuch-windows-x64.exe QuixPosKassenbuch-macos.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest checksums file
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/SHA256SUMS.txt
+
+      - name: Create draft release, upload all assets, and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_NOTES: |
+            ## QuixPosKassenbuch
+
+            Read-only S3 backup & Kassenbuch viewer for QuixPOS receipts, returns, cancellations, daily reconciliations, and settings snapshots — with embedded SQLite caching (bundled native C/Rust on Desktop, OPFS WASM on Web), Z-report sanity checks, statistics dashboard, and DATEV EXTF / Lexware CSV exports.
+
+            ### Downloads
+            - **Windows (x64):** `QuixPosKassenbuch-windows-x64.exe`
+            - **macOS (Apple Silicon):** `QuixPosKassenbuch-macos.dmg`
+            - **Checksums:** `SHA256SUMS.txt`
+
+            ### Verify Artifact Attestation
+            ```bash
+            gh attestation verify QuixPosKassenbuch-windows-x64.exe --repo ${{ github.repository }}
+            gh attestation verify QuixPosKassenbuch-macos.dmg --repo ${{ github.repository }}
+            ```
+        run: |
+          # Create as draft first so all assets are uploaded before publishing (required for GitHub Immutable Releases).
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "QuixPosKassenbuch $TAG" \
+              --notes "$RELEASE_NOTES" \
+              --draft
+          fi
+
+          gh release upload "$TAG" \
+            release-assets/QuixPosKassenbuch-windows-x64.exe \
+            release-assets/QuixPosKassenbuch-macos.dmg \
+            release-assets/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+          gh release edit "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "QuixPosKassenbuch $TAG" \
+            --notes "$RELEASE_NOTES" \
+            --draft=false \
+            --prerelease=false \
+            --latest

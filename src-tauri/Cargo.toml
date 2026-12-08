@@ -1,6 +1,6 @@
 [package]
 name = "quixpos-kassenbuch"
-version = "3.0.0"
+version = "3.0.1"
 description = "QuixPosKassenbuch - S3 Receipt & Kassenbuch Viewer"
 authors = ["QuixPOS"]
 edition = "2021"
