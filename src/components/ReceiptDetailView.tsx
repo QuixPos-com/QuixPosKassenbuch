@@ -40,6 +40,7 @@ interface ReceiptDetailViewProps {
   contentError: string | null;
   latestSettings: SettingsBackupDoc | null;
   locale: UiLocale;
+  onBackToList?: () => void;
 }
 
 function formatMoney(amount: unknown, currency = 'EUR', locale: UiLocale = 'de'): string {
@@ -100,6 +101,7 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
   contentError,
   latestSettings,
   locale,
+  onBackToList,
 }) => {
   const de = locale === 'de';
   const [tab, setTab] = useState<DetailTab>('preview');
@@ -374,6 +376,21 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
 
   return (
     <div className="detail-pane">
+      {onBackToList && (
+        <div className="mobile-detail-topbar">
+          <button
+            type="button"
+            className="mobile-back-btn"
+            onClick={onBackToList}
+          >
+            <span aria-hidden="true">←</span>
+            <span>{de ? 'Alle Belege' : 'All Receipts'}</span>
+          </button>
+          <span className="mobile-detail-filename mono" title={objectSummary.key}>
+            {objectSummary.key.split('/').pop() || objectSummary.key}
+          </span>
+        </div>
+      )}
       <div className="detail-header">
         <div className="detail-title-group">
           <h2 className="detail-key" title={objectSummary.key}>
@@ -614,39 +631,41 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                         <h3>
                           {de ? 'Positionen' : 'Line Items'} ({parsedDoc.doc.receipt.lines.length})
                         </h3>
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>{de ? 'Artikel' : 'Item'}</th>
-                              <th className="num">{de ? 'Menge' : 'Qty'}</th>
-                              <th className="num">{de ? 'MwSt' : 'Tax'}</th>
-                              <th className="num">{de ? 'Betrag' : 'Total'}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {parsedDoc.doc.receipt.lines.map((line, idx) => (
-                              <tr key={line.id || idx}>
-                                <td>
-                                  {line.name || '—'}
-                                  {line.rebatePct ? ` (-${line.rebatePct}%)` : ''}
-                                </td>
-                                <td className="num">{getLineQty(line)}</td>
-                                <td className="num">
-                                  {line.taxRate !== undefined
-                                    ? `${normalizeTaxRatePct(line.taxRate)}%`
-                                    : '—'}
-                                </td>
-                                <td className="num">
-                                  {formatMoney(
-                                    computeReceiptLineTotal(line),
-                                    parsedDoc.doc.receipt.currency || 'EUR',
-                                    locale,
-                                  )}
-                                </td>
+                        <div className="table-scroll">
+                          <table className="data-table">
+                            <thead>
+                              <tr>
+                                <th>{de ? 'Artikel' : 'Item'}</th>
+                                <th className="num">{de ? 'Menge' : 'Qty'}</th>
+                                <th className="num">{de ? 'MwSt' : 'Tax'}</th>
+                                <th className="num">{de ? 'Betrag' : 'Total'}</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody>
+                              {parsedDoc.doc.receipt.lines.map((line, idx) => (
+                                <tr key={line.id || idx}>
+                                  <td>
+                                    {line.name || '—'}
+                                    {line.rebatePct ? ` (-${line.rebatePct}%)` : ''}
+                                  </td>
+                                  <td className="num">{getLineQty(line)}</td>
+                                  <td className="num">
+                                    {line.taxRate !== undefined
+                                      ? `${normalizeTaxRatePct(line.taxRate)}%`
+                                      : '—'}
+                                  </td>
+                                  <td className="num">
+                                    {formatMoney(
+                                      computeReceiptLineTotal(line),
+                                      parsedDoc.doc.receipt.currency || 'EUR',
+                                      locale,
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
                       </section>
                     )}
 
@@ -846,41 +865,43 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                             ? 'Belege in diesem Tagesabschluss (Klick zum Anzeigen)'
                             : 'Receipts in this Reconciliation (Click to View)'}
                         </h3>
-                        <table className="data-table clickable">
-                          <thead>
-                            <tr>
-                              <th>{de ? 'Beleg-ID' : 'Receipt ID'}</th>
-                              <th>{de ? 'Zeit' : 'Time'}</th>
-                              <th>{de ? 'Status' : 'Status'}</th>
-                              <th>{de ? 'Zahlung' : 'Payment'}</th>
-                              <th className="num">{de ? 'Betrag' : 'Total'}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {sortedReconciliationReceipts.map((rec, idx) => {
-                              const isSelected = linkedReceipt?.id === rec.id;
-                              const recIso = rec.completedAt || rec.createdAt;
-                              return (
-                                <tr
-                                  key={rec.id || idx}
-                                  className={isSelected ? 'selected-row' : ''}
-                                  onClick={() => {
-                                    setLinkedReceipt(rec);
-                                    setLinkedDevice(parsedDoc.doc.tse?.device);
-                                  }}
-                                >
-                                  <td className="mono">{rec.id || `#${idx + 1}`}</td>
-                                  <td>{recIso ? formatDateTime(recIso, locale) : '—'}</td>
-                                  <td>{rec.status || '—'}</td>
-                                  <td>{rec.paymentMethod || '—'}</td>
-                                  <td className="num">
-                                    {formatMoney(rec.total, rec.currency || 'EUR', locale)}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
+                        <div className="table-scroll">
+                          <table className="data-table clickable">
+                            <thead>
+                              <tr>
+                                <th>{de ? 'Beleg-ID' : 'Receipt ID'}</th>
+                                <th>{de ? 'Zeit' : 'Time'}</th>
+                                <th>{de ? 'Status' : 'Status'}</th>
+                                <th>{de ? 'Zahlung' : 'Payment'}</th>
+                                <th className="num">{de ? 'Betrag' : 'Total'}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {sortedReconciliationReceipts.map((rec, idx) => {
+                                const isSelected = linkedReceipt?.id === rec.id;
+                                const recIso = rec.completedAt || rec.createdAt;
+                                return (
+                                  <tr
+                                    key={rec.id || idx}
+                                    className={isSelected ? 'selected-row' : ''}
+                                    onClick={() => {
+                                      setLinkedReceipt(rec);
+                                      setLinkedDevice(parsedDoc.doc.tse?.device);
+                                    }}
+                                  >
+                                    <td className="mono">{rec.id || `#${idx + 1}`}</td>
+                                    <td>{recIso ? formatDateTime(recIso, locale) : '—'}</td>
+                                    <td>{rec.status || '—'}</td>
+                                    <td>{rec.paymentMethod || '—'}</td>
+                                    <td className="num">
+                                      {formatMoney(rec.total, rec.currency || 'EUR', locale)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
                       </section>
                     )}
                 </div>
@@ -908,28 +929,30 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                     <span>{de ? 'Geheime Werte anzeigen' : 'Reveal secret values'}</span>
                   </label>
                 </div>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>{de ? 'Schlüssel' : 'Key'}</th>
-                      <th>{de ? 'Wert' : 'Value'}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredSettingsEntries.map(([key, value]) => {
-                      const masked =
-                        !revealSecrets && isSensitiveSettingKey(key) && String(value).length > 0;
-                      return (
-                        <tr key={key}>
-                          <td className="mono">{key}</td>
-                          <td className="mono break-all">
-                            {masked ? '••••••••••••' : String(value)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>{de ? 'Schlüssel' : 'Key'}</th>
+                        <th>{de ? 'Wert' : 'Value'}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredSettingsEntries.map(([key, value]) => {
+                        const masked =
+                          !revealSecrets && isSensitiveSettingKey(key) && String(value).length > 0;
+                        return (
+                          <tr key={key}>
+                            <td className="mono">{key}</td>
+                            <td className="mono break-all">
+                              {masked ? '••••••••••••' : String(value)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 

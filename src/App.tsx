@@ -168,6 +168,8 @@ export const App: React.FC = () => {
   const [cacheStats, setCacheStats] = useState<BucketCacheStats | null>(null);
   const [cacheVersion, setCacheVersion] = useState(0);
   const [mainTab, setMainTab] = useState<MainTab>('documents');
+  const [mobileView, setMobileView] = useState<'list' | 'detail'>('list');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportInitialFormat, setExportInitialFormat] = useState<ExportFormat>('datev');
   const [receiptSummaries, setReceiptSummaries] = useState<Record<string, ReceiptListSummary>>({});
@@ -467,6 +469,8 @@ export const App: React.FC = () => {
     setCacheStats(null);
     setCacheVersion(0);
     setMainTab('documents');
+    setMobileView('list');
+    setMobileMenuOpen(false);
     setExportModalOpen(false);
     setReceiptSummaries({});
     setZReportSummaries({});
@@ -494,6 +498,8 @@ export const App: React.FC = () => {
     setCategoryFilter('all');
     setSearchQuery('');
     setSelectedKey(null);
+    setMobileView('list');
+    setMobileMenuOpen(false);
     setBannerWarning(warning ?? null);
 
     // Verify S3 access immediately before asking for a PIN to persist credentials
@@ -681,7 +687,17 @@ export const App: React.FC = () => {
 
   const handleSelectKey = useCallback((key: string) => {
     setSelectedKey(key);
+    setMobileView('detail');
   }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   const selectedSummary = useMemo(
     () => objects.find((o) => o.key === selectedKey) ?? null,
@@ -693,7 +709,7 @@ export const App: React.FC = () => {
       <header className="topbar">
         <div className="brand">
           <div className="brand-badge">QP</div>
-          <div>
+          <div className="brand-text">
             <div className="brand-name">QuixPosKassenbuch</div>
             <div className="brand-sub">
               {credentials
@@ -709,7 +725,7 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        <div className="topbar-actions">
+        <div className="topbar-actions topbar-actions-desktop">
           {installPromptEvent && (
             <button
               className="btn btn-primary btn-sm"
@@ -815,7 +831,209 @@ export const App: React.FC = () => {
             {locale.toUpperCase()}
           </button>
         </div>
+
+        <div className="topbar-actions-mobile">
+          {credentials ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon-mobile"
+                disabled={loadingList || isSyncing}
+                onClick={() => void refreshBucket(credentials).catch(() => {})}
+                aria-label={de ? 'Aktualisieren' : 'Refresh'}
+                title={de ? 'Aktualisieren' : 'Refresh'}
+              >
+                <span className={loadingList ? 'spin-glyph' : ''}>↻</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-secondary btn-icon-mobile ${mobileMenuOpen ? 'is-open' : ''}`}
+                onClick={() => setMobileMenuOpen((prev) => !prev)}
+                aria-label={de ? 'Menü öffnen' : 'Open menu'}
+                aria-expanded={mobileMenuOpen}
+              >
+                <span>{mobileMenuOpen ? '✕' : '☰'}</span>
+                {isSyncing && <span className="mobile-menu-dot" />}
+              </button>
+            </>
+          ) : (
+            <>
+              {!storedVault && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setScannerOpen(true)}
+                >
+                  {de ? 'QR scannen' : 'Scan QR'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={toggleLocale}
+                title="DE / EN"
+              >
+                {locale.toUpperCase()}
+              </button>
+            </>
+          )}
+        </div>
       </header>
+
+      {mobileMenuOpen && credentials && (
+        <div
+          className="mobile-menu-backdrop"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <div
+            className="mobile-menu-sheet"
+            role="menu"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mobile-menu-status">
+              <div className="mobile-menu-bucket mono">
+                s3://{credentials.bucket}/{bucketPrefix}
+                {effectiveRegion || credentials.region
+                  ? ` (${effectiveRegion || credentials.region})`
+                  : ''}
+              </div>
+              <div className="mobile-menu-pills">
+                <span className="status-pill connected">
+                  <span className="dot" />
+                  {cacheStats
+                    ? `${cacheStats.cachedObjects}/${objects.length} ${de ? 'gecacht' : 'cached'}`
+                    : `${objects.length} ${de ? 'Dateien' : 'Files'}`}
+                </span>
+                {dbInfo && (
+                  <span className="status-pill db-pill">
+                    SQLite {dbInfo.sqliteVersion} ·{' '}
+                    {dbInfo.persistence === 'file'
+                      ? 'Native'
+                      : dbInfo.persistence === 'opfs-sahpool'
+                        ? 'OPFS'
+                        : 'RAM'}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="mobile-menu-grid">
+              {isSyncing ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm mobile-menu-btn-full"
+                  onClick={() => {
+                    handleCancelSync();
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  {de ? 'Sync stoppen' : 'Stop Sync'}
+                  {syncProgress && syncProgress.total > 0
+                    ? ` (${syncProgress.completed}/${syncProgress.total})`
+                    : ''}
+                </button>
+              ) : (
+                objects.length > 0 &&
+                (!cacheStats || cacheStats.cachedObjects < objects.length) && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm mobile-menu-btn-full"
+                    disabled={loadingList}
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void handleSyncAll();
+                    }}
+                  >
+                    {de ? 'Alle lokal cachen' : 'Cache All Locally'}
+                  </button>
+                )
+              )}
+
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setExportInitialFormat('datev');
+                  setExportModalOpen(true);
+                }}
+              >
+                DATEV Export
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setExportInitialFormat('lexware');
+                  setExportModalOpen(true);
+                }}
+              >
+                Lexware Export
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setScannerOpen(true);
+                }}
+              >
+                {de ? 'QR wechseln' : 'Switch QR'}
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  toggleLocale();
+                  setMobileMenuOpen(false);
+                }}
+              >
+                {de ? 'Sprache: DE → EN' : 'Language: EN → DE'}
+              </button>
+
+              {installPromptEvent && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm mobile-menu-btn-full"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleInstallPwa();
+                  }}
+                >
+                  {de ? 'Als App installieren (PWA)' : 'Install as App (PWA)'}
+                </button>
+              )}
+
+              {storedVault && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    handleLock();
+                  }}
+                >
+                  {de ? 'Sperren' : 'Lock'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className={`btn btn-danger-outline btn-sm ${!storedVault ? 'mobile-menu-btn-full' : ''}`}
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  handleDisconnect();
+                }}
+              >
+                {de ? 'Trennen' : 'Disconnect'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {bannerWarning && (
         <div className="banner-warning">
@@ -865,14 +1083,24 @@ export const App: React.FC = () => {
                 className={`main-nav-tab ${mainTab === 'documents' ? 'active' : ''}`}
                 onClick={() => setMainTab('documents')}
               >
-                {de ? 'Belege & Tagesabschlüsse' : 'Receipts & Z-Reports'}
+                <span className="nav-label-full">
+                  {de ? 'Belege & Tagesabschlüsse' : 'Receipts & Z-Reports'}
+                </span>
+                <span className="nav-label-short">
+                  {de ? 'Belege' : 'Receipts'}
+                </span>
                 <span className="main-nav-count">{objects.length}</span>
               </button>
               <button
                 className={`main-nav-tab ${mainTab === 'statistics' ? 'active' : ''}`}
                 onClick={() => setMainTab('statistics')}
               >
-                {de ? 'Statistiken & Kassenbuch' : 'Statistics & Cashbook'}
+                <span className="nav-label-full">
+                  {de ? 'Statistiken & Kassenbuch' : 'Statistics & Cashbook'}
+                </span>
+                <span className="nav-label-short">
+                  {de ? 'Statistiken' : 'Statistics'}
+                </span>
                 {cacheStats && cacheStats.zReportCount > 0 && (
                   <span className="main-nav-count">{cacheStats.zReportCount} Z</span>
                 )}
@@ -881,7 +1109,7 @@ export const App: React.FC = () => {
             <div className="main-nav-actions">
               <button
                 type="button"
-                className="btn btn-secondary btn-xs"
+                className="btn btn-secondary btn-xs nav-export-desktop"
                 onClick={() => {
                   setExportInitialFormat('lexware');
                   setExportModalOpen(true);
@@ -891,13 +1119,23 @@ export const App: React.FC = () => {
               </button>
               <button
                 type="button"
-                className="btn btn-primary btn-xs"
+                className="btn btn-primary btn-xs nav-export-desktop"
                 onClick={() => {
                   setExportInitialFormat('datev');
                   setExportModalOpen(true);
                 }}
               >
                 DATEV Export
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs nav-export-mobile"
+                onClick={() => {
+                  setExportInitialFormat('datev');
+                  setExportModalOpen(true);
+                }}
+              >
+                Export
               </button>
             </div>
           </nav>
@@ -922,11 +1160,18 @@ export const App: React.FC = () => {
                   setSearchQuery('');
                 }
                 setSelectedKey(key);
+                setMobileView('detail');
                 setMainTab('documents');
               }}
             />
           ) : (
-            <main className="workspace">
+            <main
+              className={`workspace ${
+                mobileView === 'detail' && selectedSummary
+                  ? 'mobile-show-detail'
+                  : 'mobile-show-list'
+              }`}
+            >
           <aside className="sidebar">
             <div className="sidebar-controls">
               <input
@@ -1004,6 +1249,7 @@ export const App: React.FC = () => {
                 contentError={objectError}
                 latestSettings={latestSettings}
                 locale={locale}
+                onBackToList={() => setMobileView('list')}
               />
             ) : (
               <div className="center-state">
