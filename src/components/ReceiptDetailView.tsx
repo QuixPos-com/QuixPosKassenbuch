@@ -470,24 +470,40 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
           className={`tab-btn ${tab === 'preview' ? 'active' : ''}`}
           onClick={() => setTab('preview')}
         >
-          {parsedDoc?.kind === 'settings'
-            ? de
-              ? 'Einstellungen'
-              : 'Settings'
-            : parsedDoc?.kind === 'reconciliation'
+          <span className="nav-label-full">
+            {parsedDoc?.kind === 'settings'
               ? de
-                ? 'Tagesabschluss & Belege'
-                : 'Reconciliation & Receipts'
-              : de
-                ? 'Belegansicht'
-                : 'Receipt View'}
+                ? 'Einstellungen'
+                : 'Settings'
+              : parsedDoc?.kind === 'reconciliation'
+                ? de
+                  ? 'Tagesabschluss & Belege'
+                  : 'Reconciliation & Receipts'
+                : de
+                  ? 'Belegansicht'
+                  : 'Receipt View'}
+          </span>
+          <span className="nav-label-short">
+            {parsedDoc?.kind === 'settings'
+              ? de
+                ? 'Einstellungen'
+                : 'Settings'
+              : parsedDoc?.kind === 'reconciliation'
+                ? de
+                  ? 'Abschluss'
+                  : 'Z-Report'
+                : de
+                  ? 'Beleg'
+                  : 'Receipt'}
+          </span>
         </button>
         {supportsTseTab && (
           <button
             className={`tab-btn ${tab === 'tse' ? 'active' : ''}`}
             onClick={() => setTab('tse')}
           >
-            <span>{de ? 'TSE QR-Code' : 'TSE QR Code'}</span>
+            <span className="nav-label-full">{de ? 'TSE QR-Code' : 'TSE QR Code'}</span>
+            <span className="nav-label-short">TSE QR</span>
             {tseTabBadge && (
               <span className={`tab-badge tab-badge-${tseTabBadge.variant}`}>
                 {tseTabBadge.text}
@@ -499,7 +515,10 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
           className={`tab-btn ${tab === 'raw' ? 'active' : ''}`}
           onClick={() => setTab('raw')}
         >
-          {de ? 'Rohdaten (JSON / Text)' : 'Raw Data (JSON / Text)'}
+          <span className="nav-label-full">
+            {de ? 'Rohdaten (JSON / Text)' : 'Raw Data (JSON / Text)'}
+          </span>
+          <span className="nav-label-short">{de ? 'Rohdaten' : 'Raw'}</span>
         </button>
       </div>
 

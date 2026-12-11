@@ -120,17 +120,28 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
     const barSlot = plotW / pts.length;
     const barW = Math.max(2, Math.min(18, barSlot * 0.72));
 
-    // 14-day trailing moving average
-    const maPoints: string[] = [];
-    for (let i = 0; i < pts.length; i += 1) {
-      const start = Math.max(0, i - 13);
+    // Helper for trailing simple moving average (O(n) sliding window)
+    const buildSma = (windowSize: number) => {
+      const points: string[] = [];
+      const values: number[] = [];
       let sum = 0;
-      for (let j = start; j <= i; j += 1) sum += pts[j].grossTotal;
-      const avg = sum / (i - start + 1);
-      const x = padLeft + i * barSlot + barSlot / 2;
-      const y = padTop + plotH - (avg / maxVal) * plotH;
-      maPoints.push(`${x.toFixed(1)},${y.toFixed(1)}`);
-    }
+      for (let i = 0; i < pts.length; i += 1) {
+        sum += pts[i].grossTotal;
+        if (i >= windowSize) {
+          sum -= pts[i - windowSize].grossTotal;
+        }
+        const count = Math.min(i + 1, windowSize);
+        const avg = sum / count;
+        values.push(avg);
+        const x = padLeft + i * barSlot + barSlot / 2;
+        const y = padTop + plotH - (avg / maxVal) * plotH;
+        points.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+      }
+      return { polyline: points.join(' '), values };
+    };
+
+    const sma14 = buildSma(14);
+    const sma100 = buildSma(100);
 
     const yTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => ({
       val: maxVal * frac,
@@ -150,7 +161,10 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
       barW,
       maxVal,
       pts,
-      maPolyline: maPoints.join(' '),
+      ma14Polyline: sma14.polyline,
+      ma14Values: sma14.values,
+      ma100Polyline: sma100.polyline,
+      ma100Values: sma100.values,
       yTicks,
       xLabelStep,
     };
@@ -447,8 +461,8 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                   <div>
                     <h3>
                       {de
-                        ? 'Tagesumsatz-Verlauf & 14-Tage-Trend (Z-Berichte)'
-                        : 'Daily Revenue Trend & 14-Day Moving Average (Z-Reports)'}
+                        ? 'Tagesumsatz-Verlauf & gleitende Durchschnitte (Z-Berichte)'
+                        : 'Daily Revenue Trend & Moving Averages (Z-Reports)'}
                     </h3>
                     <p className="stats-card-sub">
                       {de
@@ -463,7 +477,11 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                     </span>
                     <span className="legend-item">
                       <span className="legend-swatch line-swatch" />
-                      {de ? '14-Tage Ø' : '14-Day Avg'}
+                      {de ? '14T SMA' : '14d SMA'}
+                    </span>
+                    <span className="legend-item">
+                      <span className="legend-swatch line-swatch-100" />
+                      {de ? '100T SMA' : '100d SMA'}
                     </span>
                   </div>
                 </div>
@@ -511,7 +529,7 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                             onClick={() => onOpenObject(p.s3Key)}
                           >
                             <title>
-                              {`Z#${p.reconciliationId} (${p.date}): ${fmtMoney(p.grossTotal, p.currency, locale)} · ${p.salesCount} sales`}
+                              {`Z#${p.reconciliationId} (${p.date}): ${fmtMoney(p.grossTotal, p.currency, locale)} · ${p.salesCount} ${de ? 'Verkäufe' : 'sales'} · 14d SMA: ${fmtMoney(dailyChart.ma14Values[i], p.currency, locale)} · 100d SMA: ${fmtMoney(dailyChart.ma100Values[i], p.currency, locale)}`}
                             </title>
                           </rect>
                           {i % dailyChart.xLabelStep === 0 && (
@@ -534,7 +552,17 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                       strokeWidth="2.2"
                       strokeLinejoin="round"
                       strokeLinecap="round"
-                      points={dailyChart.maPolyline}
+                      pointerEvents="none"
+                      points={dailyChart.ma14Polyline}
+                    />
+                    <polyline
+                      fill="none"
+                      stroke="#ea580c"
+                      strokeWidth="2.2"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      pointerEvents="none"
+                      points={dailyChart.ma100Polyline}
                     />
                   </svg>
                 </div>
