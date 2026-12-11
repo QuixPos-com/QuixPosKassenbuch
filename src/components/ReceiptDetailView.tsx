@@ -22,8 +22,9 @@ import type {
   TseDeviceSnapshot,
   UiLocale,
 } from '../types';
+import { TseQrPanel } from './TseQrPanel';
 
-type DetailTab = 'preview' | 'raw';
+type DetailTab = 'preview' | 'tse' | 'raw';
 
 interface ReceiptDetailViewProps {
   bucket: string;
@@ -109,11 +110,36 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
   );
 
   useEffect(() => {
-    setTab('preview');
     setLinkedReceipt(null);
     setLinkedDevice(undefined);
     setSettingsSearch('');
   }, [objectSummary.key]);
+
+  const supportsTseTab =
+    parsedDoc?.kind === 'receipt' || parsedDoc?.kind === 'reconciliation';
+
+  useEffect(() => {
+    if (parsedDoc && tab === 'tse' && !supportsTseTab) {
+      setTab('preview');
+    }
+  }, [parsedDoc, tab, supportsTseTab]);
+
+  const tseTabBadge = useMemo(() => {
+    if (parsedDoc?.kind === 'receipt') {
+      const hasQr = Boolean(parsedDoc.doc.tse?.qrString || parsedDoc.doc.receipt.tseQrString);
+      const hasErr = Boolean(parsedDoc.doc.tse?.error || parsedDoc.doc.receipt.tseError);
+      if (hasQr) return { text: 'QR', variant: 'ok' as const };
+      if (hasErr) return { text: '!', variant: 'warn' as const };
+      return null;
+    }
+    if (parsedDoc?.kind === 'reconciliation') {
+      const list = parsedDoc.doc.receipts ?? [];
+      const count = list.filter((r) => Boolean(r.tseQrString && String(r.tseQrString).trim())).length;
+      if (count > 0) return { text: String(count), variant: 'ok' as const };
+      return null;
+    }
+    return null;
+  }, [parsedDoc]);
 
   useEffect(() => {
     if (parsedDoc?.kind !== 'reconciliation') {
@@ -392,9 +418,22 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                 ? 'Tagesabschluss & Belege'
                 : 'Reconciliation & Receipts'
               : de
-                ? 'Belegansicht & TSE'
-                : 'Receipt & TSE View'}
+                ? 'Belegansicht'
+                : 'Receipt View'}
         </button>
+        {supportsTseTab && (
+          <button
+            className={`tab-btn ${tab === 'tse' ? 'active' : ''}`}
+            onClick={() => setTab('tse')}
+          >
+            <span>{de ? 'TSE QR-Code' : 'TSE QR Code'}</span>
+            {tseTabBadge && (
+              <span className={`tab-badge tab-badge-${tseTabBadge.variant}`}>
+                {tseTabBadge.text}
+              </span>
+            )}
+          </button>
+        )}
         <button
           className={`tab-btn ${tab === 'raw' ? 'active' : ''}`}
           onClick={() => setTab('raw')}
@@ -413,6 +452,20 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
 
         {!loadingContent && contentError && (
           <div className="alert-error">{contentError}</div>
+        )}
+
+        {!loadingContent && !contentError && parsedDoc && tab === 'tse' && supportsTseTab && (
+          <TseQrPanel
+            receiptDoc={parsedDoc.kind === 'receipt' ? parsedDoc.doc : undefined}
+            reconciliationDoc={parsedDoc.kind === 'reconciliation' ? parsedDoc.doc : undefined}
+            linkedReceipt={linkedReceipt}
+            onSelectLinkedReceipt={(rec, dev) => {
+              setLinkedReceipt(rec);
+              setLinkedDevice(dev);
+            }}
+            locale={locale}
+            fileBaseName={baseFileName}
+          />
         )}
 
         {!loadingContent && !contentError && parsedDoc && tab === 'raw' && (
@@ -581,22 +634,37 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                   <section className="info-card">
                     <div className="card-header-row">
                       <h3>{de ? 'TSE-Daten (KassenSichV)' : 'TSE Signature Data'}</h3>
-                      {parsedDoc.doc.tse?.qrString && (
-                        <button
-                          className="btn btn-secondary btn-xs"
-                          onClick={() =>
-                            void copyText(parsedDoc.doc.tse?.qrString || '', 'tse')
-                          }
-                        >
-                          {copiedLabel === 'tse'
-                            ? de
-                              ? 'QR kopiert ✓'
-                              : 'QR copied ✓'
-                            : de
-                              ? 'TSE-QR kopieren'
-                              : 'Copy TSE QR'}
-                        </button>
-                      )}
+                      <div className="card-header-actions">
+                        {(parsedDoc.doc.tse?.qrString || parsedDoc.doc.receipt.tseQrString) && (
+                          <>
+                            <button
+                              className="btn btn-primary btn-xs"
+                              onClick={() => setTab('tse')}
+                            >
+                              {de ? 'Als QR anzeigen' : 'Show QR'}
+                            </button>
+                            <button
+                              className="btn btn-secondary btn-xs"
+                              onClick={() =>
+                                void copyText(
+                                  parsedDoc.doc.tse?.qrString ||
+                                    parsedDoc.doc.receipt.tseQrString ||
+                                    '',
+                                  'tse',
+                                )
+                              }
+                            >
+                              {copiedLabel === 'tse'
+                                ? de
+                                  ? 'QR kopiert ✓'
+                                  : 'QR copied ✓'
+                                : de
+                                  ? 'TSE-QR kopieren'
+                                  : 'Copy TSE QR'}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                     <dl className="kv-grid">
                       <dt>{de ? 'Kassen-ID' : 'Register ID'}</dt>

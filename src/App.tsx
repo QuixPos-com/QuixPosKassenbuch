@@ -1,9 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountingExportModal } from './components/AccountingExportModal';
 import { PinSetupModal, PinUnlockStage } from './components/PinVault';
 import { QrScannerModal } from './components/QrScannerModal';
 import { ReceiptDetailView } from './components/ReceiptDetailView';
 import { StatisticsDashboard } from './components/StatisticsDashboard';
+import {
+  VirtualizedObjectList,
+  type IndexedS3Object,
+} from './components/VirtualizedObjectList';
 import type { ExportFormat } from './export/accountingExport';
 import {
   decryptCredentialsWithPin,
@@ -97,19 +101,28 @@ function loadSavedLocale(): UiLocale {
   }
 }
 
-function formatShortDate(iso: string, locale: UiLocale): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return new Intl.DateTimeFormat(locale === 'de' ? 'de-DE' : 'en-US', {
-    dateStyle: 'short',
-    timeStyle: 'short',
-  }).format(d);
+function extractMonthKey(obj: S3ObjectSummary): string {
+  const parts = obj.key.split('/');
+  for (const part of parts) {
+    if (/^\d{4}-\d{2}$/.test(part)) return part;
+  }
+  const filename = parts[parts.length - 1] ?? obj.key;
+  const fnameMatch = /_(\d{4})(\d{2})\d{2}T/.exec(filename);
+  if (fnameMatch) return `${fnameMatch[1]}-${fnameMatch[2]}`;
+  if (/^\d{4}-\d{2}/.test(obj.lastModified)) return obj.lastModified.slice(0, 7);
+  return '';
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
+function formatMonthLabel(monthKey: string, locale: UiLocale): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!m) return monthKey;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1));
+  if (Number.isNaN(d.getTime())) return monthKey;
+  return new Intl.DateTimeFormat(locale === 'de' ? 'de-DE' : 'en-US', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(d);
 }
 
 export const App: React.FC = () => {
@@ -132,7 +145,9 @@ export const App: React.FC = () => {
   const [bannerWarning, setBannerWarning] = useState<string | null>(null);
 
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [monthFilter, setMonthFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const [docCache, setDocCache] = useState<Record<string, ParsedBackupDoc>>({});
@@ -436,6 +451,9 @@ export const App: React.FC = () => {
     setEffectiveRegion(null);
     setBucketPrefix('');
     setObjects([]);
+    setMonthFilter('all');
+    setCategoryFilter('all');
+    setSearchQuery('');
     setSelectedKey(null);
     setDocCache({});
     setLatestSettings(null);
@@ -448,6 +466,9 @@ export const App: React.FC = () => {
   const handleConnect = async (creds: S3QrCredentials, warning?: string) => {
     setDocCache({});
     setLatestSettings(null);
+    setMonthFilter('all');
+    setCategoryFilter('all');
+    setSearchQuery('');
     setSelectedKey(null);
     setBannerWarning(warning ?? null);
 
@@ -507,9 +528,39 @@ export const App: React.FC = () => {
     clearSessionState();
   };
 
+  const indexedObjects = useMemo<IndexedS3Object[]>(() => {
+    return objects.map((obj) => {
+      const filename = obj.key.split('/').pop() || obj.key;
+      return {
+        obj,
+        category: classifyKeyCategory(obj.key),
+        filename,
+        monthKey: extractMonthKey(obj),
+        searchHaystack: `${obj.key.toLowerCase()}\n${obj.lastModified.toLowerCase()}`,
+      };
+    });
+  }, [objects]);
+
+  const availableMonths = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of indexedObjects) {
+      if (item.monthKey) {
+        counts.set(item.monthKey, (counts.get(item.monthKey) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([month, count]) => ({ month, count }));
+  }, [indexedObjects]);
+
+  const monthScopedObjects = useMemo(() => {
+    if (monthFilter === 'all') return indexedObjects;
+    return indexedObjects.filter((item) => item.monthKey === monthFilter);
+  }, [indexedObjects, monthFilter]);
+
   const countsByCategory = useMemo(() => {
     const counts: Record<CategoryFilter, number> = {
-      all: objects.length,
+      all: monthScopedObjects.length,
       receipt: 0,
       retoure: 0,
       storno: 0,
@@ -520,27 +571,26 @@ export const App: React.FC = () => {
       settings: 0,
       other: 0,
     };
-    for (const obj of objects) {
-      counts[classifyKeyCategory(obj.key)] += 1;
+    for (const item of monthScopedObjects) {
+      counts[item.category] += 1;
     }
     return counts;
-  }, [objects]);
+  }, [monthScopedObjects]);
+
+  const categoryScopedObjects = useMemo(() => {
+    if (categoryFilter === 'all') return monthScopedObjects;
+    return monthScopedObjects.filter((item) => item.category === categoryFilter);
+  }, [monthScopedObjects, categoryFilter]);
 
   const filteredObjects = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    return objects.filter((obj) => {
-      const cat = classifyKeyCategory(obj.key);
-      if (categoryFilter !== 'all' && cat !== categoryFilter) {
-        return false;
-      }
-      if (!needle) return true;
-      if (
-        obj.key.toLowerCase().includes(needle) ||
-        obj.lastModified.toLowerCase().includes(needle)
-      ) {
+    const needle = deferredSearchQuery.trim().toLowerCase();
+    if (!needle) return categoryScopedObjects;
+    return categoryScopedObjects.filter((item) => {
+      if (item.searchHaystack.includes(needle)) {
         return true;
       }
-      const dbSummary = receiptSummaries[obj.key];
+      const key = item.obj.key;
+      const dbSummary = receiptSummaries[key];
       if (dbSummary) {
         if (
           String(dbSummary.receipt_id ?? '').toLowerCase().includes(needle) ||
@@ -549,7 +599,7 @@ export const App: React.FC = () => {
           return true;
         }
       }
-      const cached = docCache[obj.key];
+      const cached = docCache[key];
       if (cached?.kind === 'receipt') {
         const r = cached.doc.receipt;
         return (
@@ -561,7 +611,11 @@ export const App: React.FC = () => {
       }
       return false;
     });
-  }, [objects, categoryFilter, searchQuery, docCache, receiptSummaries]);
+  }, [categoryScopedObjects, deferredSearchQuery, docCache, receiptSummaries]);
+
+  const handleSelectKey = useCallback((key: string) => {
+    setSelectedKey(key);
+  }, []);
 
   const selectedSummary = useMemo(
     () => objects.find((o) => o.key === selectedKey) ?? null,
@@ -796,6 +850,11 @@ export const App: React.FC = () => {
                 setExportModalOpen(true);
               }}
               onOpenObject={(key) => {
+                if (!filteredObjects.some((item) => item.obj.key === key)) {
+                  setMonthFilter('all');
+                  setCategoryFilter('all');
+                  setSearchQuery('');
+                }
                 setSelectedKey(key);
                 setMainTab('documents');
               }}
@@ -813,9 +872,32 @@ export const App: React.FC = () => {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
+              {availableMonths.length > 1 && (
+                <div className="sidebar-month-row">
+                  <label className="sidebar-month-label" htmlFor="sidebar-month-select">
+                    {de ? 'Monat' : 'Month'}
+                  </label>
+                  <select
+                    id="sidebar-month-select"
+                    className="sidebar-month-select"
+                    value={monthFilter}
+                    onChange={(e) => setMonthFilter(e.target.value)}
+                  >
+                    <option value="all">
+                      {de ? 'Alle Monate' : 'All Months'} ({objects.length.toLocaleString(de ? 'de-DE' : 'en-US')})
+                    </option>
+                    {availableMonths.map(({ month, count }) => (
+                      <option key={month} value={month}>
+                        {formatMonthLabel(month, locale)} ({month}) · {count.toLocaleString(de ? 'de-DE' : 'en-US')}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="filter-chips">
                 {CATEGORY_ORDER.filter(
-                  (cat) => cat === 'all' || countsByCategory[cat] > 0,
+                  (cat) =>
+                    cat === 'all' || cat === categoryFilter || countsByCategory[cat] > 0,
                 ).map((cat) => (
                   <button
                     key={cat}
@@ -831,70 +913,17 @@ export const App: React.FC = () => {
 
             {listError && <div className="sidebar-error">{listError}</div>}
 
-            <div className="object-list">
-              {loadingList && objects.length === 0 && (
-                <div className="center-state">
-                  <div className="spinner" />
-                  <p>{de ? 'Lade S3-Bucket…' : 'Loading S3 bucket…'}</p>
-                </div>
-              )}
-
-              {!loadingList && filteredObjects.length === 0 && (
-                <div className="empty-list">
-                  {objects.length === 0
-                    ? de
-                      ? 'Keine Dateien im Bucket gefunden.'
-                      : 'No files found in this bucket.'
-                    : de
-                      ? 'Keine Treffer für den aktuellen Filter.'
-                      : 'No files match the current filter.'}
-                </div>
-              )}
-
-              {filteredObjects.map((obj) => {
-                const cat = classifyKeyCategory(obj.key);
-                const filename = obj.key.split('/').pop() || obj.key;
-                const cached = docCache[obj.key];
-                const dbSummary = receiptSummaries[obj.key];
-                const totalValue =
-                  cached?.kind === 'receipt' && cached.doc.receipt?.total !== undefined
-                    ? Number(cached.doc.receipt.total)
-                    : dbSummary?.total !== null && dbSummary?.total !== undefined
-                      ? Number(dbSummary.total)
-                      : null;
-                const currencyValue =
-                  (cached?.kind === 'receipt' ? cached.doc.receipt?.currency : null) ||
-                  dbSummary?.currency ||
-                  'EUR';
-                const totalLabel =
-                  totalValue !== null ? `${totalValue.toFixed(2)} ${currencyValue}` : null;
-                const isSelected = obj.key === selectedKey;
-
-                return (
-                  <button
-                    key={obj.key}
-                    className={`object-row ${isSelected ? 'selected' : ''}`}
-                    onClick={() => setSelectedKey(obj.key)}
-                  >
-                    <div className="object-row-top">
-                      <span className={`cat-badge cat-${cat}`}>
-                        {categoryLabel(cat, locale)}
-                      </span>
-                      <span className="object-date">
-                        {formatShortDate(obj.lastModified, locale)}
-                      </span>
-                    </div>
-                    <div className="object-key" title={obj.key}>
-                      {dbSummary?.receipt_id ? `${dbSummary.receipt_id} · ${filename}` : filename}
-                    </div>
-                    <div className="object-row-bottom">
-                      <span>{formatSize(obj.size)}</span>
-                      {totalLabel && <span className="row-amount">{totalLabel}</span>}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            <VirtualizedObjectList
+              items={filteredObjects}
+              totalCount={objects.length}
+              selectedKey={selectedKey}
+              onSelectKey={handleSelectKey}
+              loadingList={loadingList}
+              locale={locale}
+              categoryLabel={categoryLabel}
+              receiptSummaries={receiptSummaries}
+              docCache={docCache}
+            />
           </aside>
 
           <section className="content-area">
