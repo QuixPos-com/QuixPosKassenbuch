@@ -11,6 +11,7 @@ export interface S3ObjectSummary {
   lastModified: string;
   size: number;
   etag: string;
+  docDate?: string;
 }
 
 export interface S3ListResponse {

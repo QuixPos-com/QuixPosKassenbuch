@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
+import { parseDocTimestampMs } from '../qrParser';
 import type {
   ReceiptBackupDoc,
   ReceiptRecord,
@@ -222,10 +223,17 @@ export const TseQrPanel: React.FC<TseQrPanelProps> = ({
   const [qrRenderError, setQrRenderError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const reconciliationReceipts = useMemo(
-    () => (Array.isArray(reconciliationDoc?.receipts) ? reconciliationDoc.receipts : []),
-    [reconciliationDoc],
-  );
+  const reconciliationReceipts = useMemo(() => {
+    if (!Array.isArray(reconciliationDoc?.receipts)) return [];
+    return [...reconciliationDoc.receipts].sort((a, b) => {
+      const aMs = parseDocTimestampMs(a.completedAt ?? a.createdAt);
+      const bMs = parseDocTimestampMs(b.completedAt ?? b.createdAt);
+      if (bMs !== aMs) return bMs - aMs;
+      const aId = String(a.id ?? '');
+      const bId = String(b.id ?? '');
+      return bId < aId ? -1 : bId > aId ? 1 : 0;
+    });
+  }, [reconciliationDoc]);
 
   // For reconciliations: if no linked receipt is selected yet, default to the first receipt with a TSE QR
   const activeReconciliationReceipt = useMemo<ReceiptRecord | null>(() => {

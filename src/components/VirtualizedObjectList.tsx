@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReceiptListSummary } from '../db';
+import type { ReceiptListSummary, ZReportListSummary } from '../db';
 import type { BackupCategory, ParsedBackupDoc, S3ObjectSummary, UiLocale } from '../types';
 
 export interface IndexedS3Object {
@@ -7,6 +7,8 @@ export interface IndexedS3Object {
   category: BackupCategory;
   filename: string;
   monthKey: string;
+  effectiveDate: string;
+  sortTimeMs: number;
   searchHaystack: string;
 }
 
@@ -41,6 +43,7 @@ export interface VirtualizedObjectListProps {
   locale: UiLocale;
   categoryLabel: (cat: BackupCategory, locale: UiLocale) => string;
   receiptSummaries: Record<string, ReceiptListSummary>;
+  zReportSummaries: Record<string, ZReportListSummary>;
   docCache: Record<string, ParsedBackupDoc>;
 }
 
@@ -54,6 +57,7 @@ export const VirtualizedObjectList: React.FC<VirtualizedObjectListProps> = React
     locale,
     categoryLabel,
     receiptSummaries,
+    zReportSummaries,
     docCache,
   }) => {
     const de = locale === 'de';
@@ -186,21 +190,42 @@ export const VirtualizedObjectList: React.FC<VirtualizedObjectListProps> = React
             <div className="virtual-spacer" style={{ height: `${totalHeight}px` }}>
               {visibleSlice.map((entry, offset) => {
                 const idx = startIndex + offset;
-                const { obj, category: cat, filename } = entry;
+                const { obj, category: cat, filename, effectiveDate } = entry;
                 const cached = docCache[obj.key];
                 const dbSummary = receiptSummaries[obj.key];
+                const zSummary = zReportSummaries[obj.key];
+                const recReport =
+                  cached?.kind === 'reconciliation' && cached.doc.report
+                    ? (cached.doc.report as Record<string, unknown>)
+                    : null;
+
                 const totalValue =
                   cached?.kind === 'receipt' && cached.doc.receipt?.total !== undefined
                     ? Number(cached.doc.receipt.total)
                     : dbSummary?.total !== null && dbSummary?.total !== undefined
                       ? Number(dbSummary.total)
-                      : null;
+                      : recReport?.grossTotal !== undefined && Number.isFinite(Number(recReport.grossTotal))
+                        ? Number(recReport.grossTotal)
+                        : zSummary?.gross_total !== null && zSummary?.gross_total !== undefined
+                          ? Number(zSummary.gross_total)
+                          : null;
                 const currencyValue =
                   (cached?.kind === 'receipt' ? cached.doc.receipt?.currency : null) ||
+                  (typeof recReport?.currency === 'string' ? recReport.currency : null) ||
                   dbSummary?.currency ||
+                  zSummary?.currency ||
                   'EUR';
                 const totalLabel =
                   totalValue !== null ? `${totalValue.toFixed(2)} ${currencyValue}` : null;
+
+                const zId =
+                  (cached?.kind === 'reconciliation' ? cached.doc.reconciliation?.id : undefined) ??
+                  zSummary?.reconciliation_id;
+                const rowTitle = dbSummary?.receipt_id
+                  ? `${dbSummary.receipt_id} · ${filename}`
+                  : zId !== null && zId !== undefined
+                    ? `Z#${zId} · ${filename}`
+                    : filename;
                 const isSelected = obj.key === selectedKey;
 
                 return (
@@ -219,11 +244,11 @@ export const VirtualizedObjectList: React.FC<VirtualizedObjectListProps> = React
                         {categoryLabel(cat, locale)}
                       </span>
                       <span className="object-date">
-                        {formatShortDateFast(obj.lastModified, locale)}
+                        {formatShortDateFast(effectiveDate, locale)}
                       </span>
                     </div>
                     <div className="object-key" title={obj.key}>
-                      {dbSummary?.receipt_id ? `${dbSummary.receipt_id} · ${filename}` : filename}
+                      {rowTitle}
                     </div>
                     <div className="object-row-bottom">
                       <span>{formatSize(obj.size)}</span>

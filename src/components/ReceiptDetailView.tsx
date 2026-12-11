@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { getDatabase, loadReconciliationCrossCheck } from '../db';
 import {
+  extractParsedDocDate,
+  extractTimestampFromKey,
+  parseDocTimestampMs,
+} from '../qrParser';
+import {
   computeReceiptLineTotal,
   getLineQty,
   normalizeTaxRatePct,
@@ -162,9 +167,17 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
         ? Number(prevRec.id)
         : null;
 
+    const embeddedReceiptIds = Array.isArray(parsedDoc.doc.receipts)
+      ? parsedDoc.doc.receipts
+          .map((r) => (typeof r?.id === 'string' ? r.id.trim() : ''))
+          .filter(Boolean)
+      : [];
+
     let cancelled = false;
     getDatabase()
-      .then(({ db }) => loadReconciliationCrossCheck(db, bucket, recId, prevRecId))
+      .then(({ db }) =>
+        loadReconciliationCrossCheck(db, bucket, recId, prevRecId, embeddedReceiptIds),
+      )
       .then((res) => {
         if (!cancelled) setDbCrossCheck(res);
       })
@@ -298,6 +311,29 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
 
   const baseFileName = (objectSummary.key.split('/').pop() || 'beleg').replace(/\.txt$/i, '');
 
+  const effectiveDocDate = useMemo(
+    () =>
+      extractParsedDocDate(parsedDoc) ||
+      objectSummary.docDate ||
+      extractTimestampFromKey(objectSummary.key) ||
+      objectSummary.lastModified,
+    [parsedDoc, objectSummary],
+  );
+
+  const sortedReconciliationReceipts = useMemo<ReceiptRecord[]>(() => {
+    if (parsedDoc?.kind !== 'reconciliation' || !Array.isArray(parsedDoc.doc.receipts)) {
+      return [];
+    }
+    return [...parsedDoc.doc.receipts].sort((a, b) => {
+      const aMs = parseDocTimestampMs(a.completedAt ?? a.createdAt);
+      const bMs = parseDocTimestampMs(b.completedAt ?? b.createdAt);
+      if (bMs !== aMs) return bMs - aMs;
+      const aId = String(a.id ?? '');
+      const bId = String(b.id ?? '');
+      return bId < aId ? -1 : bId > aId ? 1 : 0;
+    });
+  }, [parsedDoc]);
+
   const renderPaperCard = (textDoc: RenderedReceiptText) => (
     <div className="thermal-paper thermal-paper-text">
       <div className="thermal-paper-toolbar">
@@ -344,7 +380,15 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
             {objectSummary.key}
           </h2>
           <div className="detail-meta">
-            <span>{formatDateTime(objectSummary.lastModified, locale)}</span>
+            <span
+              title={
+                objectSummary.lastModified
+                  ? `${de ? 'S3-Upload' : 'S3 upload'}: ${formatDateTime(objectSummary.lastModified, locale)}`
+                  : undefined
+              }
+            >
+              {formatDateTime(effectiveDocDate, locale)}
+            </span>
             <span>•</span>
             <span>{formatBytes(objectSummary.size)}</span>
             {parsedDoc?.kind === 'receipt' && parsedDoc.doc.receipt?.id && (
@@ -795,8 +839,7 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                     </dl>
                   </section>
 
-                  {Array.isArray(parsedDoc.doc.receipts) &&
-                    parsedDoc.doc.receipts.length > 0 && (
+                  {sortedReconciliationReceipts.length > 0 && (
                       <section className="info-card">
                         <h3>
                           {de
@@ -807,14 +850,16 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                           <thead>
                             <tr>
                               <th>{de ? 'Beleg-ID' : 'Receipt ID'}</th>
+                              <th>{de ? 'Zeit' : 'Time'}</th>
                               <th>{de ? 'Status' : 'Status'}</th>
                               <th>{de ? 'Zahlung' : 'Payment'}</th>
                               <th className="num">{de ? 'Betrag' : 'Total'}</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {parsedDoc.doc.receipts.map((rec, idx) => {
+                            {sortedReconciliationReceipts.map((rec, idx) => {
                               const isSelected = linkedReceipt?.id === rec.id;
+                              const recIso = rec.completedAt || rec.createdAt;
                               return (
                                 <tr
                                   key={rec.id || idx}
@@ -825,6 +870,7 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
                                   }}
                                 >
                                   <td className="mono">{rec.id || `#${idx + 1}`}</td>
+                                  <td>{recIso ? formatDateTime(recIso, locale) : '—'}</td>
                                   <td>{rec.status || '—'}</td>
                                   <td>{rec.paymentMethod || '—'}</td>
                                   <td className="num">

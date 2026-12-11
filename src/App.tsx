@@ -24,15 +24,24 @@ import {
   getDatabase,
   loadCachedCatalog,
   loadLatestCachedSettings,
+  loadObjectBackedUpDateMap,
   loadReceiptSummaryMap,
+  loadZReportSummaryMap,
   syncBucketToLocalDb,
   upsertS3Catalog,
   type BucketCacheStats,
   type DbInfo,
   type ReceiptListSummary,
   type SyncProgress,
+  type ZReportListSummary,
 } from './db';
-import { classifyKeyCategory, parseBackupDocument } from './qrParser';
+import {
+  classifyKeyCategory,
+  extractParsedDocDate,
+  extractTimestampFromKey,
+  parseBackupDocument,
+  parseDocTimestampMs,
+} from './qrParser';
 import { getS3Object, hasTauriIpc, listS3Objects } from './s3Api';
 import type {
   BackupCategory,
@@ -162,6 +171,8 @@ export const App: React.FC = () => {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportInitialFormat, setExportInitialFormat] = useState<ExportFormat>('datev');
   const [receiptSummaries, setReceiptSummaries] = useState<Record<string, ReceiptListSummary>>({});
+  const [zReportSummaries, setZReportSummaries] = useState<Record<string, ZReportListSummary>>({});
+  const [backedUpDates, setBackedUpDates] = useState<Record<string, string>>({});
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [installPromptEvent, setInstallPromptEvent] =
@@ -225,12 +236,16 @@ export const App: React.FC = () => {
   const refreshDbSummaries = useCallback(async (bucket: string) => {
     try {
       const { db } = await getDatabase();
-      const [stats, summaries] = await Promise.all([
+      const [stats, summaries, zSummaries, objDates] = await Promise.all([
         getBucketCacheStats(db, bucket),
         loadReceiptSummaryMap(db, bucket),
+        loadZReportSummaryMap(db, bucket),
+        loadObjectBackedUpDateMap(db, bucket),
       ]);
       setCacheStats(stats);
       setReceiptSummaries(summaries);
+      setZReportSummaries(zSummaries);
+      setBackedUpDates(objDates);
       setCacheVersion((v) => v + 1);
     } catch (err) {
       console.error('[QuixPosKassenbuch/db] Failed refreshing DB summaries:', err);
@@ -316,32 +331,39 @@ export const App: React.FC = () => {
 
       try {
         const res = await listS3Objects(creds);
-        setObjects(res.objects);
         setEffectiveRegion(res.effectiveRegion);
         setBucketPrefix(res.prefix);
 
-        // Persist S3 catalog metadata into SQLite
+        let orderedObjects = res.objects;
+
+        // Persist S3 catalog metadata into SQLite and merge known in-document timestamps
         try {
           const { db } = await getDatabase();
           await upsertS3Catalog(db, creds.bucket, res.objects);
+          const merged = await loadCachedCatalog(db, creds.bucket);
+          if (merged.length > 0) {
+            orderedObjects = merged;
+          }
           void refreshDbSummaries(creds.bucket);
         } catch (err) {
           console.warn('[QuixPosKassenbuch/db] Failed persisting S3 catalog:', err);
         }
 
-        // Automatically select the first receipt/reconciliation (or first object)
+        setObjects(orderedObjects);
+
+        // Automatically select the newest receipt/reconciliation by document date (or newest object)
         setSelectedKey((prev) => {
-          if (prev && res.objects.some((o) => o.key === prev)) return prev;
+          if (prev && orderedObjects.some((o) => o.key === prev)) return prev;
           const preferred =
-            res.objects.find((o) => {
+            orderedObjects.find((o) => {
               const cat = classifyKeyCategory(o.key);
               return cat !== 'settings' && cat !== 'other';
-            }) ?? res.objects[0];
+            }) ?? orderedObjects[0];
           return preferred?.key ?? null;
         });
 
-        // Preload latest settings snapshot (from SQLite cache or S3) so receipt rendering has templates
-        const newestSettingsObj = res.objects.find(
+        // Preload latest settings snapshot (ordered by document timestamp, not S3 upload date)
+        const newestSettingsObj = orderedObjects.find(
           (o) => classifyKeyCategory(o.key) === 'settings',
         );
         if (newestSettingsObj) {
@@ -447,6 +469,8 @@ export const App: React.FC = () => {
     setMainTab('documents');
     setExportModalOpen(false);
     setReceiptSummaries({});
+    setZReportSummaries({});
+    setBackedUpDates({});
     setCredentials(null);
     setEffectiveRegion(null);
     setBucketPrefix('');
@@ -529,17 +553,45 @@ export const App: React.FC = () => {
   };
 
   const indexedObjects = useMemo<IndexedS3Object[]>(() => {
-    return objects.map((obj) => {
+    const items = objects.map((obj) => {
       const filename = obj.key.split('/').pop() || obj.key;
+      const cached = docCache[obj.key];
+      const recSum = receiptSummaries[obj.key];
+      const zSum = zReportSummaries[obj.key];
+      const effectiveDate =
+        extractParsedDocDate(cached) ||
+        recSum?.completed_at ||
+        zSum?.created_at ||
+        backedUpDates[obj.key] ||
+        obj.docDate ||
+        extractTimestampFromKey(obj.key) ||
+        obj.lastModified;
+      const sortTimeMs = parseDocTimestampMs(effectiveDate);
+      const monthKey = /^\d{4}-\d{2}/.test(effectiveDate)
+        ? effectiveDate.slice(0, 7)
+        : extractMonthKey(obj);
       return {
         obj,
         category: classifyKeyCategory(obj.key),
         filename,
-        monthKey: extractMonthKey(obj),
-        searchHaystack: `${obj.key.toLowerCase()}\n${obj.lastModified.toLowerCase()}`,
+        monthKey,
+        effectiveDate,
+        sortTimeMs,
+        searchHaystack: `${obj.key.toLowerCase()}\n${effectiveDate.toLowerCase()}`,
       };
     });
-  }, [objects]);
+
+    items.sort((a, b) => {
+      const diff = b.sortTimeMs - a.sortTimeMs;
+      if (diff !== 0) return diff;
+      if (b.obj.key !== a.obj.key) {
+        return b.obj.key < a.obj.key ? -1 : 1;
+      }
+      return 0;
+    });
+
+    return items;
+  }, [objects, docCache, receiptSummaries, zReportSummaries, backedUpDates]);
 
   const availableMonths = useMemo(() => {
     const counts = new Map<string, number>();
@@ -599,6 +651,13 @@ export const App: React.FC = () => {
           return true;
         }
       }
+      const zSummary = zReportSummaries[key];
+      if (zSummary && zSummary.reconciliation_id !== null) {
+        const zIdStr = String(zSummary.reconciliation_id);
+        if (zIdStr.includes(needle) || `z#${zIdStr}`.includes(needle)) {
+          return true;
+        }
+      }
       const cached = docCache[key];
       if (cached?.kind === 'receipt') {
         const r = cached.doc.receipt;
@@ -609,9 +668,16 @@ export const App: React.FC = () => {
           String(cached.doc.company ?? '').toLowerCase().includes(needle)
         );
       }
+      if (cached?.kind === 'reconciliation') {
+        const zId = cached.doc.reconciliation?.id;
+        if (zId !== undefined && zId !== null) {
+          const zIdStr = String(zId);
+          return zIdStr.includes(needle) || `z#${zIdStr}`.includes(needle);
+        }
+      }
       return false;
     });
-  }, [categoryScopedObjects, deferredSearchQuery, docCache, receiptSummaries]);
+  }, [categoryScopedObjects, deferredSearchQuery, docCache, receiptSummaries, zReportSummaries]);
 
   const handleSelectKey = useCallback((key: string) => {
     setSelectedKey(key);
@@ -922,6 +988,7 @@ export const App: React.FC = () => {
               locale={locale}
               categoryLabel={categoryLabel}
               receiptSummaries={receiptSummaries}
+              zReportSummaries={zReportSummaries}
               docCache={docCache}
             />
           </aside>

@@ -1,4 +1,8 @@
-import { parseBackupDocument } from '../qrParser';
+import {
+  extractTimestampFromKey,
+  parseBackupDocument,
+  parseDocTimestampMs,
+} from '../qrParser';
 import { getS3Object } from '../s3Api';
 import type {
   ParsedBackupDoc,
@@ -30,6 +34,15 @@ export interface ReceiptListSummary {
   payment_method: string | null;
   completed_at: string | null;
   reconciliation_id: number | null;
+}
+
+export interface ZReportListSummary {
+  s3_key: string;
+  reconciliation_id: number | null;
+  created_at: string | null;
+  gross_total: number | null;
+  currency: string | null;
+  sales_count: number | null;
 }
 
 export interface ZReportSummaryRow {
@@ -82,19 +95,35 @@ export async function loadCachedCatalog(
     last_modified: string | null;
     size: number | null;
     etag: string | null;
+    doc_date: string | null;
   }>(
-    `SELECT s3_key, last_modified, size, etag
-     FROM s3_objects
-     WHERE bucket = ?
-     ORDER BY last_modified DESC, s3_key DESC`,
+    `SELECT
+       o.s3_key,
+       o.last_modified,
+       o.size,
+       o.etag,
+       COALESCE(r.completed_at, r.created_at, z.created_at, o.backed_up_at) AS doc_date
+     FROM s3_objects o
+     LEFT JOIN receipts r ON r.bucket = o.bucket AND r.s3_key = o.s3_key
+     LEFT JOIN z_reports z ON z.bucket = o.bucket AND z.s3_key = o.s3_key
+     WHERE o.bucket = ?`,
     [bucket],
   );
-  return rows.map((r) => ({
+  const items: S3ObjectSummary[] = rows.map((r) => ({
     key: r.s3_key,
     lastModified: r.last_modified ?? '',
     size: Number(r.size ?? 0),
     etag: r.etag ?? '',
+    docDate: r.doc_date ?? extractTimestampFromKey(r.s3_key) ?? undefined,
   }));
+  items.sort((a, b) => {
+    const diff =
+      parseDocTimestampMs(b.docDate ?? b.lastModified) -
+      parseDocTimestampMs(a.docDate ?? a.lastModified);
+    if (diff !== 0) return diff;
+    return b.key < a.key ? -1 : b.key > a.key ? 1 : 0;
+  });
+  return items;
 }
 
 export async function getCachedDocument(
@@ -141,7 +170,7 @@ export async function loadLatestCachedSettings(
     `SELECT o.raw_content
      FROM s3_objects o
      WHERE o.bucket = ? AND o.category = 'settings' AND o.raw_content IS NOT NULL
-     ORDER BY o.last_modified DESC, o.s3_key DESC
+     ORDER BY COALESCE(o.backed_up_at, o.s3_key) DESC, o.last_modified DESC
      LIMIT 1`,
     [bucket],
   );
@@ -189,7 +218,15 @@ export async function loadReceiptSummaryMap(
   bucket: string,
 ): Promise<Record<string, ReceiptListSummary>> {
   const rows = await db.select<ReceiptListSummary>(
-    `SELECT s3_key, doc_type, receipt_id, total, currency, payment_method, completed_at, reconciliation_id
+    `SELECT
+       s3_key,
+       doc_type,
+       receipt_id,
+       total,
+       currency,
+       payment_method,
+       COALESCE(completed_at, created_at, backed_up_at) AS completed_at,
+       reconciliation_id
      FROM receipts
      WHERE bucket = ?`,
     [bucket],
@@ -197,6 +234,46 @@ export async function loadReceiptSummaryMap(
   const map: Record<string, ReceiptListSummary> = {};
   for (const row of rows) {
     map[row.s3_key] = row;
+  }
+  return map;
+}
+
+export async function loadZReportSummaryMap(
+  db: DbAdapter,
+  bucket: string,
+): Promise<Record<string, ZReportListSummary>> {
+  const rows = await db.select<ZReportListSummary>(
+    `SELECT
+       s3_key,
+       reconciliation_id,
+       COALESCE(created_at, backed_up_at) AS created_at,
+       gross_total,
+       currency,
+       sales_count
+     FROM z_reports
+     WHERE bucket = ?`,
+    [bucket],
+  );
+  const map: Record<string, ZReportListSummary> = {};
+  for (const row of rows) {
+    map[row.s3_key] = row;
+  }
+  return map;
+}
+
+export async function loadObjectBackedUpDateMap(
+  db: DbAdapter,
+  bucket: string,
+): Promise<Record<string, string>> {
+  const rows = await db.select<{ s3_key: string; backed_up_at: string }>(
+    `SELECT s3_key, backed_up_at
+     FROM s3_objects
+     WHERE bucket = ? AND backed_up_at IS NOT NULL`,
+    [bucket],
+  );
+  const map: Record<string, string> = {};
+  for (const row of rows) {
+    map[row.s3_key] = row.backed_up_at;
   }
   return map;
 }
@@ -230,16 +307,24 @@ export async function getPendingDownloadKeys(
   }>(
     `SELECT s3_key, last_modified, size, etag
      FROM s3_objects
-     WHERE bucket = ? AND raw_content IS NULL
-     ORDER BY last_modified DESC, s3_key DESC`,
+     WHERE bucket = ? AND raw_content IS NULL`,
     [bucket],
   );
-  return rows.map((r) => ({
+  const items: S3ObjectSummary[] = rows.map((r) => ({
     key: r.s3_key,
     lastModified: r.last_modified ?? '',
     size: Number(r.size ?? 0),
     etag: r.etag ?? '',
+    docDate: extractTimestampFromKey(r.s3_key) ?? undefined,
   }));
+  items.sort((a, b) => {
+    const diff =
+      parseDocTimestampMs(b.docDate ?? b.lastModified) -
+      parseDocTimestampMs(a.docDate ?? a.lastModified);
+    if (diff !== 0) return diff;
+    return b.key < a.key ? -1 : b.key > a.key ? 1 : 0;
+  });
+  return items;
 }
 
 /**

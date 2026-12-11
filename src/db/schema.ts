@@ -1,6 +1,7 @@
-import type { DbAdapter } from './types';
+import { parseBackupDocument } from '../qrParser';
+import type { DbAdapter, DbStatement } from './types';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
 export const SCHEMA_V1_SQL = `
 CREATE TABLE IF NOT EXISTS s3_objects (
@@ -295,12 +296,120 @@ CREATE TABLE IF NOT EXISTS settings_snapshots (
 );
 `;
 
+export const SCHEMA_V2_SQL = `
+CREATE TABLE IF NOT EXISTS z_report_receipts (
+  bucket            TEXT NOT NULL,
+  s3_key            TEXT NOT NULL,
+  reconciliation_id INTEGER NOT NULL,
+  receipt_id        TEXT NOT NULL,
+  PRIMARY KEY (bucket, s3_key, receipt_id),
+  FOREIGN KEY (bucket, s3_key) REFERENCES z_reports(bucket, s3_key) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_z_report_receipts_lookup
+  ON z_report_receipts (bucket, receipt_id);
+
+CREATE INDEX IF NOT EXISTS idx_z_report_receipts_rec
+  ON z_report_receipts (bucket, reconciliation_id);
+`;
+
+async function backfillZReportReceipts(db: DbAdapter): Promise<void> {
+  const zObjects = await db.select<{
+    bucket: string;
+    s3_key: string;
+    raw_content: string;
+  }>(
+    `SELECT o.bucket, o.s3_key, o.raw_content
+     FROM s3_objects o
+     JOIN z_reports z ON z.bucket = o.bucket AND z.s3_key = o.s3_key
+     WHERE o.raw_content IS NOT NULL`,
+  );
+
+  if (zObjects.length === 0) return;
+
+  const insertSql = `
+    INSERT OR REPLACE INTO z_report_receipts (
+      bucket, s3_key, reconciliation_id, receipt_id
+    ) VALUES (?, ?, ?, ?)
+  `;
+  const linkStmts: DbStatement[] = [];
+
+  for (const row of zObjects) {
+    try {
+      const parsed = parseBackupDocument(row.raw_content);
+      if (parsed.kind !== 'reconciliation') continue;
+      const doc = parsed.doc;
+      const rep = (doc.report ?? {}) as Record<string, unknown>;
+      const recMeta = ((rep.reconciliation ?? doc.reconciliation) ?? {}) as Record<string, unknown>;
+      const recIdNum = Number(recMeta.id ?? doc.reconciliation?.id);
+      if (!Number.isFinite(recIdNum)) continue;
+      const recId = Math.trunc(recIdNum);
+
+      const seenIds = new Set<string>();
+      if (Array.isArray(doc.receipts)) {
+        for (const r of doc.receipts) {
+          const rid = typeof r?.id === 'string' ? r.id.trim() : '';
+          if (rid) seenIds.add(rid);
+        }
+      }
+      if (Array.isArray(rep.cancelled)) {
+        for (const c of rep.cancelled) {
+          const rec = c && typeof c === 'object' ? (c as Record<string, unknown>) : null;
+          const rid = typeof rec?.id === 'string' ? rec.id.trim() : '';
+          if (rid) seenIds.add(rid);
+        }
+      }
+
+      for (const rid of seenIds) {
+        linkStmts.push({
+          sql: insertSql,
+          params: [row.bucket, row.s3_key, recId, rid],
+        });
+      }
+    } catch {
+      // Ignore malformed raw documents during migration
+    }
+  }
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < linkStmts.length; i += CHUNK_SIZE) {
+    await db.batch(linkStmts.slice(i, i + CHUNK_SIZE));
+  }
+
+  await db.execute(
+    `UPDATE receipts
+     SET reconciliation_id = (
+       SELECT zr.reconciliation_id
+       FROM z_report_receipts zr
+       WHERE zr.bucket = receipts.bucket
+         AND zr.receipt_id = receipts.receipt_id
+       ORDER BY zr.reconciliation_id DESC
+       LIMIT 1
+     )
+     WHERE reconciliation_id IS NULL
+       AND receipt_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM z_report_receipts zr
+         WHERE zr.bucket = receipts.bucket
+           AND zr.receipt_id = receipts.receipt_id
+       )`,
+  );
+}
+
 export async function runMigrations(db: DbAdapter): Promise<void> {
   const rows = await db.select<{ user_version: number }>('PRAGMA user_version');
   const currentVersion = Number(rows[0]?.user_version ?? 0);
 
   if (currentVersion < 1) {
     await db.execScript(SCHEMA_V1_SQL);
+  }
+
+  if (currentVersion < 2) {
+    await db.execScript(SCHEMA_V2_SQL);
+    if (currentVersion >= 1) {
+      await backfillZReportReceipts(db);
+    }
     await db.execScript(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
   }
 }

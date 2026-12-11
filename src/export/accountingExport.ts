@@ -457,7 +457,7 @@ export async function buildBookingRowsFromDb(
 
   // Granularity = individual receipts (receipt, retoure, invoice, deposit, withdrawal; excludes cancelled stornos)
   const whereParts = [
-    'bucket = ?',
+    '_rn = 1',
     "doc_type IN ('receipt', 'retoure', 'invoice', 'deposit', 'withdrawal')",
   ];
   const params: (string | number)[] = [bucket];
@@ -471,14 +471,28 @@ export async function buildBookingRowsFromDb(
   }
 
   const receipts = await db.select<ReceiptExportRow>(
-    `SELECT
+    `WITH canonical_receipts AS (
+       SELECT
+         *,
+         ROW_NUMBER() OVER (
+           PARTITION BY COALESCE(NULLIF(receipt_id, ''), s3_key)
+           ORDER BY
+             CASE WHEN doc_type = 'storno' OR status = 'cancelled' THEN 1 ELSE 0 END DESC,
+             CASE WHEN tse_transaction_number IS NOT NULL AND tse_transaction_number <> '' THEN 1 ELSE 0 END DESC,
+             COALESCE(backed_up_at, completed_at, created_at, '') DESC,
+             s3_key DESC
+         ) AS _rn
+       FROM receipts
+       WHERE bucket = ?
+     )
+     SELECT
        s3_key, doc_type, receipt_id, completed_at, created_at, currency,
        total, net_total, tax_total,
        tax_19_gross, tax_19_net, tax_19_tax,
        tax_7_gross, tax_7_net, tax_7_tax,
        tax_0_gross,
        payment_method, reconciliation_id, tse_transaction_number, sumup_card_type
-     FROM receipts
+     FROM canonical_receipts
      WHERE ${whereParts.join(' AND ')}
      ORDER BY COALESCE(completed_at, created_at) ASC, receipt_id ASC`,
     params,

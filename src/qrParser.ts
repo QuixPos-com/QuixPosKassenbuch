@@ -92,6 +92,71 @@ export function classifyKeyCategory(key: string): BackupCategory {
   return 'other';
 }
 
+const KEY_TIMESTAMP_RE = /_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})?Z/i;
+
+/**
+ * Extracts an ISO-8601 UTC timestamp embedded in a QuixPOS backup filename
+ * (e.g. `2026-12/receipt_20261211T161224689Z.txt` -> `2026-12-11T16:12:24.689Z`).
+ */
+export function extractTimestampFromKey(key: string): string | null {
+  const filename = key.split('/').pop() ?? key;
+  const m = KEY_TIMESTAMP_RE.exec(filename);
+  if (!m) return null;
+  return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.${m[7] ?? '000'}Z`;
+}
+
+function nonEmptyIso(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Extracts the true business/document timestamp from inside a parsed backup document
+ * (receipt completion/creation time, Z-report creation time, or settings snapshot time),
+ * ignoring the S3 file upload date.
+ */
+export function extractParsedDocDate(parsed: ParsedBackupDoc | null | undefined): string | null {
+  if (!parsed) return null;
+  if (parsed.kind === 'receipt') {
+    const r = parsed.doc.receipt;
+    return (
+      nonEmptyIso(r?.completedAt) ??
+      nonEmptyIso(r?.createdAt) ??
+      nonEmptyIso(parsed.doc.backedUpAt)
+    );
+  }
+  if (parsed.kind === 'reconciliation') {
+    const rep =
+      parsed.doc.report && typeof parsed.doc.report === 'object'
+        ? (parsed.doc.report as Record<string, unknown>)
+        : null;
+    const repRec =
+      rep?.reconciliation && typeof rep.reconciliation === 'object'
+        ? (rep.reconciliation as Record<string, unknown>)
+        : null;
+    return (
+      nonEmptyIso(parsed.doc.reconciliation?.createdAt) ??
+      nonEmptyIso(repRec?.createdAt) ??
+      nonEmptyIso(parsed.doc.backedUpAt)
+    );
+  }
+  if (parsed.kind === 'settings') {
+    return nonEmptyIso(parsed.doc.backedUpAt);
+  }
+  if (parsed.kind === 'raw' && parsed.json && typeof parsed.json === 'object' && !Array.isArray(parsed.json)) {
+    const obj = parsed.json as Record<string, unknown>;
+    return nonEmptyIso(obj.completedAt) ?? nonEmptyIso(obj.createdAt) ?? nonEmptyIso(obj.backedUpAt);
+  }
+  return null;
+}
+
+export function parseDocTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function parseBackupDocument(rawText: string): ParsedBackupDoc {
   try {
     const parsed = JSON.parse(rawText) as Record<string, unknown> | null;

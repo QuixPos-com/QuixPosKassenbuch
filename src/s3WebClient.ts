@@ -1,3 +1,4 @@
+import { extractTimestampFromKey, parseDocTimestampMs } from './qrParser';
 import type {
   S3ListResponse,
   S3ObjectContent,
@@ -540,11 +541,15 @@ export async function listS3ObjectsWeb(creds: S3QrCredentials): Promise<S3ListRe
     break;
   }
 
-  // Sort newest first by LastModified (ISO-8601 UTC strings compare lexicographically), then key desc.
+  // Sort newest first by embedded document timestamp (falling back to S3 LastModified), then key desc.
+  const sortTs = new Map<string, number>();
+  for (const obj of objects) {
+    const docIso = extractTimestampFromKey(obj.key) ?? obj.lastModified;
+    sortTs.set(obj.key, parseDocTimestampMs(docIso));
+  }
   objects.sort((a, b) => {
-    if (b.lastModified !== a.lastModified) {
-      return b.lastModified < a.lastModified ? -1 : 1;
-    }
+    const diff = (sortTs.get(b.key) ?? 0) - (sortTs.get(a.key) ?? 0);
+    if (diff !== 0) return diff;
     if (b.key !== a.key) {
       return b.key < a.key ? -1 : 1;
     }

@@ -327,6 +327,53 @@ pub fn format_s3_error(status: u16, body: &str) -> String {
     }
 }
 
+fn extract_timestamp_from_key(key: &str) -> Option<String> {
+    let filename = key.rsplit('/').next().unwrap_or(key);
+    let bytes = filename.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'_' {
+            continue;
+        }
+        let s = &filename[i + 1..];
+        let sb = s.as_bytes();
+        if sb.len() < 16 || sb[8] != b'T' {
+            continue;
+        }
+        if !sb[0..8].iter().all(|b| b.is_ascii_digit())
+            || !sb[9..15].iter().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if sb.len() >= 19
+            && sb[15..18].iter().all(|b| b.is_ascii_digit())
+            && (sb[18] == b'Z' || sb[18] == b'z')
+        {
+            return Some(format!(
+                "{}-{}-{}T{}:{}:{}.{}Z",
+                &s[0..4],
+                &s[4..6],
+                &s[6..8],
+                &s[9..11],
+                &s[11..13],
+                &s[13..15],
+                &s[15..18]
+            ));
+        }
+        if sb[15] == b'Z' || sb[15] == b'z' {
+            return Some(format!(
+                "{}-{}-{}T{}:{}:{}.000Z",
+                &s[0..4],
+                &s[4..6],
+                &s[6..8],
+                &s[9..11],
+                &s[11..13],
+                &s[13..15]
+            ));
+        }
+    }
+    None
+}
+
 pub async fn list_objects(creds: &S3Credentials) -> Result<S3ListResponse, String> {
     let target = normalize_target(creds)?;
     let client = Client::builder()
@@ -373,11 +420,13 @@ pub async fn list_objects(creds: &S3Credentials) -> Result<S3ListResponse, Strin
         break;
     }
 
-    // Sort newest first by LastModified (ISO-8601 UTC strings compare lexicographically), then key desc.
+    // Sort newest first by embedded document timestamp (falling back to S3 LastModified), then key desc.
     objects.sort_by(|a, b| {
-        b.last_modified
-            .cmp(&a.last_modified)
-            .then_with(|| b.key.cmp(&a.key))
+        let a_ts = extract_timestamp_from_key(&a.key);
+        let b_ts = extract_timestamp_from_key(&b.key);
+        let a_eff = a_ts.as_deref().unwrap_or(&a.last_modified);
+        let b_eff = b_ts.as_deref().unwrap_or(&b.last_modified);
+        b_eff.cmp(a_eff).then_with(|| b.key.cmp(&a.key))
     });
 
     Ok(S3ListResponse {

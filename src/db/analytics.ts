@@ -145,11 +145,23 @@ function num(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+const CANONICAL_RECEIPT_RANK_SQL = `
+  ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(NULLIF(receipt_id, ''), s3_key)
+    ORDER BY
+      CASE WHEN doc_type = 'storno' OR status = 'cancelled' THEN 1 ELSE 0 END DESC,
+      CASE WHEN tse_transaction_number IS NOT NULL AND tse_transaction_number <> '' THEN 1 ELSE 0 END DESC,
+      COALESCE(backed_up_at, completed_at, created_at, '') DESC,
+      s3_key DESC
+  ) AS _rn
+`;
+
 export async function loadReconciliationCrossCheck(
   db: DbAdapter,
   bucket: string,
   reconciliationId: number,
   previousReconciliationId?: number | null,
+  embeddedReceiptIds?: string[],
 ): Promise<DbReconciliationCrossCheck> {
   const [objRow] = await db.select<{ total: number; cached: number }>(
     `SELECT
@@ -160,26 +172,72 @@ export async function loadReconciliationCrossCheck(
     [bucket],
   );
 
+  const cleanIds = Array.from(
+    new Set((embeddedReceiptIds ?? []).map((id) => String(id ?? '').trim()).filter(Boolean)),
+  );
+  const useInlineIds = cleanIds.length > 0 && cleanIds.length <= 900;
+  const inlineIdsClause = useInlineIds
+    ? `OR receipt_id IN (${cleanIds.map(() => '?').join(', ')})`
+    : '';
+  const matchParams: (string | number)[] = [
+    bucket,
+    reconciliationId,
+    bucket,
+    reconciliationId,
+    ...(useInlineIds ? cleanIds : []),
+  ];
+
   const [recRow] = await db.select<Record<string, unknown>>(
-    `SELECT
-       COUNT(*) AS total_cnt,
-       SUM(CASE WHEN doc_type = 'receipt' THEN 1 ELSE 0 END) AS sales_cnt,
-       COALESCE(SUM(CASE WHEN doc_type = 'receipt' THEN total ELSE 0 END), 0) AS sales_gross,
-       SUM(CASE WHEN doc_type = 'retoure' THEN 1 ELSE 0 END) AS ret_cnt,
-       COALESCE(SUM(CASE WHEN doc_type = 'retoure' THEN total ELSE 0 END), 0) AS ret_gross,
-       SUM(CASE WHEN doc_type = 'invoice' THEN 1 ELSE 0 END) AS inv_cnt,
-       COALESCE(SUM(CASE WHEN doc_type = 'invoice' THEN total ELSE 0 END), 0) AS inv_gross,
-       SUM(CASE WHEN doc_type = 'storno' THEN 1 ELSE 0 END) AS storno_cnt,
-       SUM(CASE WHEN doc_type = 'deposit' THEN 1 ELSE 0 END) AS dep_cnt,
-       COALESCE(SUM(CASE WHEN doc_type = 'deposit' THEN ABS(total) ELSE 0 END), 0) AS dep_gross,
-       SUM(CASE WHEN doc_type = 'withdrawal' THEN 1 ELSE 0 END) AS wdr_cnt,
-       COALESCE(SUM(CASE WHEN doc_type = 'withdrawal' THEN ABS(total) ELSE 0 END), 0) AS wdr_gross,
-       COALESCE(SUM(CASE WHEN doc_type IN ('receipt', 'retoure') AND payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash_gross,
-       COALESCE(SUM(CASE WHEN doc_type IN ('receipt', 'retoure') AND payment_method = 'card' THEN total ELSE 0 END), 0) AS card_gross,
-       SUM(CASE WHEN tse_error IS NOT NULL AND tse_error <> '' THEN 1 ELSE 0 END) AS tse_err_cnt
-     FROM receipts
-     WHERE bucket = ? AND reconciliation_id = ?`,
-    [bucket, reconciliationId],
+    `WITH matched_files AS (
+       SELECT
+         doc_type,
+         status,
+         receipt_id,
+         s3_key,
+         total,
+         payment_method,
+         tse_error,
+         tse_transaction_number,
+         backed_up_at,
+         completed_at,
+         created_at,
+         ${CANONICAL_RECEIPT_RANK_SQL}
+       FROM receipts
+       WHERE bucket = ?
+         AND (
+           reconciliation_id = ?
+           OR (
+             reconciliation_id IS NULL
+             AND (
+               receipt_id IN (
+                 SELECT zr.receipt_id
+                 FROM z_report_receipts zr
+                 WHERE zr.bucket = ? AND zr.reconciliation_id = ?
+               )
+               ${inlineIdsClause}
+             )
+           )
+         )
+     )
+     SELECT
+       COUNT(*) AS raw_file_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 THEN 1 ELSE 0 END), 0) AS total_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'receipt' THEN 1 ELSE 0 END), 0) AS sales_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'receipt' THEN total ELSE 0 END), 0) AS sales_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'retoure' THEN 1 ELSE 0 END), 0) AS ret_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'retoure' THEN total ELSE 0 END), 0) AS ret_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'invoice' THEN 1 ELSE 0 END), 0) AS inv_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'invoice' THEN total ELSE 0 END), 0) AS inv_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'storno' THEN 1 ELSE 0 END), 0) AS storno_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'deposit' THEN 1 ELSE 0 END), 0) AS dep_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'deposit' THEN ABS(total) ELSE 0 END), 0) AS dep_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'withdrawal' THEN 1 ELSE 0 END), 0) AS wdr_cnt,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type = 'withdrawal' THEN ABS(total) ELSE 0 END), 0) AS wdr_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type IN ('receipt', 'retoure') AND payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND doc_type IN ('receipt', 'retoure') AND payment_method = 'card' THEN total ELSE 0 END), 0) AS card_gross,
+       COALESCE(SUM(CASE WHEN _rn = 1 AND tse_error IS NOT NULL AND tse_error <> '' THEN 1 ELSE 0 END), 0) AS tse_err_cnt
+     FROM matched_files`,
+    matchParams,
   );
 
   let prevZReportId: number | null = null;
@@ -206,6 +264,7 @@ export async function loadReconciliationCrossCheck(
     cachedTotalObjectsForBucket: num(objRow?.cached),
     catalogTotalObjectsForBucket: num(objRow?.total),
     dbReceiptCount: num(recRow?.total_cnt),
+    dbRawFileCount: num(recRow?.raw_file_cnt),
     dbSalesCount: num(recRow?.sales_cnt),
     dbSalesGross: round2(num(recRow?.sales_gross)),
     dbReturnsCount: num(recRow?.ret_cnt),
@@ -261,7 +320,12 @@ export async function loadDashboardAnalytics(
       [bucket],
     ),
     db.select<Record<string, unknown>>(
-      `SELECT
+      `WITH canonical_receipts AS (
+         SELECT *, ${CANONICAL_RECEIPT_RANK_SQL}
+         FROM receipts
+         WHERE bucket = ?
+       )
+       SELECT
          COUNT(*) AS total_docs,
          SUM(CASE WHEN doc_type = 'receipt' THEN 1 ELSE 0 END) AS sales_cnt,
          COALESCE(SUM(CASE WHEN doc_type = 'receipt' THEN total ELSE 0 END), 0) AS sales_gross,
@@ -277,8 +341,8 @@ export async function loadDashboardAnalytics(
          COALESCE(SUM(CASE WHEN doc_type IN ('receipt', 'retoure') AND payment_method = 'card' THEN total ELSE 0 END), 0) AS card_sum,
          SUM(CASE WHEN tse_error IS NOT NULL AND tse_error <> '' THEN 1 ELSE 0 END) AS tse_err_cnt,
          AVG(CASE WHEN doc_type = 'receipt' THEN item_qty_total END) AS avg_items
-       FROM receipts
-       WHERE bucket = ?`,
+       FROM canonical_receipts
+       WHERE _rn = 1`,
       [bucket],
     ),
     db.select<{ total_lines: number }>(
@@ -286,34 +350,49 @@ export async function loadDashboardAnalytics(
       [bucket],
     ),
     db.select<{ card_type: string; tx_count: number; gross_total: number }>(
-      `SELECT
+      `WITH canonical_receipts AS (
+         SELECT sumup_card_type, sumup_id, doc_type, total, ${CANONICAL_RECEIPT_RANK_SQL}
+         FROM receipts
+         WHERE bucket = ?
+       )
+       SELECT
          COALESCE(NULLIF(TRIM(sumup_card_type), ''), 'UNKNOWN') AS card_type,
          COUNT(*) AS tx_count,
          ROUND(COALESCE(SUM(total), 0), 2) AS gross_total
-       FROM receipts
-       WHERE bucket = ? AND sumup_id IS NOT NULL AND doc_type IN ('receipt', 'retoure')
+       FROM canonical_receipts
+       WHERE _rn = 1 AND sumup_id IS NOT NULL AND doc_type IN ('receipt', 'retoure')
        GROUP BY card_type
        ORDER BY tx_count DESC`,
       [bucket],
     ),
     db.select<{ name: string; sku: string | null; qty_total: number; gross_total: number }>(
-      `SELECT
+      `WITH canonical_receipts AS (
+         SELECT s3_key, doc_type, ${CANONICAL_RECEIPT_RANK_SQL}
+         FROM receipts
+         WHERE bucket = ?
+       )
+       SELECT
          COALESCE(NULLIF(TRIM(rl.name), ''), rl.sku, 'Unbekannt') AS name,
          MAX(rl.sku) AS sku,
          ROUND(SUM(rl.qty), 2) AS qty_total,
          ROUND(SUM(rl.gross_amount), 2) AS gross_total
        FROM receipt_lines rl
-       JOIN receipts r ON r.bucket = rl.bucket AND r.s3_key = rl.s3_key
+       JOIN canonical_receipts r ON r.s3_key = rl.s3_key AND r._rn = 1
        WHERE rl.bucket = ? AND r.doc_type IN ('receipt', 'retoure') AND rl.cash_movement IS NULL
        GROUP BY name
        ORDER BY gross_total DESC
        LIMIT 12`,
-      [bucket],
+      [bucket, bucket],
     ),
     db.select<{ completed_at: string; total: number }>(
-      `SELECT completed_at, total
-       FROM receipts
-       WHERE bucket = ? AND doc_type IN ('receipt', 'retoure') AND completed_at IS NOT NULL`,
+      `WITH canonical_receipts AS (
+         SELECT completed_at, total, doc_type, ${CANONICAL_RECEIPT_RANK_SQL}
+         FROM receipts
+         WHERE bucket = ?
+       )
+       SELECT completed_at, total
+       FROM canonical_receipts
+       WHERE _rn = 1 AND doc_type IN ('receipt', 'retoure') AND completed_at IS NOT NULL`,
       [bucket],
     ),
   ]);

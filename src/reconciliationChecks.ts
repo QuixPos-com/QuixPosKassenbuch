@@ -15,6 +15,7 @@ export interface DbReconciliationCrossCheck {
   cachedTotalObjectsForBucket: number;
   catalogTotalObjectsForBucket: number;
   dbReceiptCount: number;
+  dbRawFileCount?: number;
   dbSalesCount: number;
   dbSalesGross: number;
   dbReturnsCount: number;
@@ -402,6 +403,15 @@ export function runReconciliationSanityChecks(
         approxEq(round2(dbCross.dbCashGross), repPayCash) &&
         approxEq(round2(dbCross.dbCardGross), repPayCard);
 
+      const rawFiles = dbCross.dbRawFileCount ?? dbCross.dbReceiptCount;
+      const extraSnapshots = Math.max(0, rawFiles - dbCross.dbReceiptCount);
+      const snapshotDetail =
+        extraSnapshots > 0
+          ? de
+            ? `${rawFiles} S3-Dateien für ${dbCross.dbReceiptCount} Belege (${extraSnapshots} aktualisierte Backfill-Snapshots dedupliziert)`
+            : `${rawFiles} S3 files for ${dbCross.dbReceiptCount} receipts (${extraSnapshots} superseded backfill snapshot(s) deduplicated)`
+          : undefined;
+
       checks.push({
         id: 'sqlite-s3-cross',
         label: de ? 'S3-Einzelbelege (SQLite-Abgleich)' : 'S3 Individual Files (SQLite Cross-Check)',
@@ -414,6 +424,7 @@ export function runReconciliationSanityChecks(
             : de
               ? `Abweichung zu S3-Einzeldateien: ${dbCross.dbReceiptCount} vs. ${embedded.length} Belege, ${fmtMoney(dbPosGross, currency, locale)} vs. ${fmtMoney(repGrossTotal, currency, locale)}`
               : `Mismatch vs. S3 files: ${dbCross.dbReceiptCount} vs. ${embedded.length} receipts, ${fmtMoney(dbPosGross, currency, locale)} vs. ${fmtMoney(repGrossTotal, currency, locale)}`,
+        detail: snapshotDetail,
       });
     }
 

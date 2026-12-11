@@ -119,7 +119,13 @@ INSERT OR REPLACE INTO receipts (
   ?, ?, ?,
   ?,
   ?, ?, ?, ?,
-  ?, ?, ?, ?, ?,
+  ?, ?, ?, ?, COALESCE(?, (
+    SELECT zr.reconciliation_id
+    FROM z_report_receipts zr
+    WHERE zr.bucket = ? AND zr.receipt_id = ?
+    ORDER BY zr.reconciliation_id DESC
+    LIMIT 1
+  )),
   ?, ?, ?, ?, ?,
   ?, ?, ?,
   ?, ?, ?,
@@ -214,6 +220,22 @@ const INSERT_Z_CANCELLED_SQL = `
 INSERT INTO z_report_cancelled (
   bucket, s3_key, reconciliation_id, cancel_index, receipt_id, reason, net, gross
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
+const DELETE_Z_RECEIPTS_SQL = `DELETE FROM z_report_receipts WHERE bucket = ? AND s3_key = ?`;
+const INSERT_Z_RECEIPT_SQL = `
+INSERT OR REPLACE INTO z_report_receipts (
+  bucket, s3_key, reconciliation_id, receipt_id
+) VALUES (?, ?, ?, ?)
+`;
+const BACKFILL_RECEIPTS_RECONCILIATION_SQL = `
+UPDATE receipts
+SET reconciliation_id = ?
+WHERE bucket = ?
+  AND reconciliation_id IS NULL
+  AND receipt_id IN (
+    SELECT receipt_id FROM z_report_receipts WHERE bucket = ? AND s3_key = ?
+  )
 `;
 
 const UPSERT_SETTINGS_SQL = `
@@ -378,6 +400,8 @@ function buildReceiptStatements(
       numOrNull(r.cashChange),
       strOrNull(r.returnOf),
       intOrNull(r.reconciliationId),
+      bucket,
+      strOrNull(r.id),
       strOrNull(r.customerNumber),
       strOrNull(r.externalOrderNumber),
       strOrNull(r.note),
@@ -612,13 +636,46 @@ function buildZReportStatements(
     ],
   };
 
-  return [
+  const receiptLinkStatements: DbStatement[] = [];
+  if (reconciliationId !== null) {
+    const embeddedReceipts = Array.isArray(doc.receipts) ? doc.receipts : [];
+    const seenReceiptIds = new Set<string>();
+    for (const rawRec of embeddedReceipts) {
+      const rec = asRecord(rawRec);
+      const rid = strOrNull(rec?.id)?.trim();
+      if (rid) seenReceiptIds.add(rid);
+    }
+    for (const rawCan of cancelledRaw) {
+      const c = asRecord(rawCan);
+      const rid = strOrNull(c?.id)?.trim();
+      if (rid) seenReceiptIds.add(rid);
+    }
+    for (const rid of seenReceiptIds) {
+      receiptLinkStatements.push({
+        sql: INSERT_Z_RECEIPT_SQL,
+        params: [bucket, s3Key, reconciliationId, rid],
+      });
+    }
+  }
+
+  const statements: DbStatement[] = [
     zStmt,
     { sql: DELETE_Z_TAX_ROWS_SQL, params: [bucket, s3Key] },
     ...taxRowStatements,
     { sql: DELETE_Z_CANCELLED_SQL, params: [bucket, s3Key] },
     ...cancelledStatements,
+    { sql: DELETE_Z_RECEIPTS_SQL, params: [bucket, s3Key] },
+    ...receiptLinkStatements,
   ];
+
+  if (reconciliationId !== null && receiptLinkStatements.length > 0) {
+    statements.push({
+      sql: BACKFILL_RECEIPTS_RECONCILIATION_SQL,
+      params: [reconciliationId, bucket, bucket, s3Key],
+    });
+  }
+
+  return statements;
 }
 
 function buildSettingsStatements(
