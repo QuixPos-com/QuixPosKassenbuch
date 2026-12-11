@@ -29,6 +29,7 @@ interface ParsedDsfinvkQr {
 interface ResolvedTseContext {
   receiptId: string | null;
   docType: string | null;
+  completedAt: string | null;
   cashRegisterId: string | null;
   transactionNumber: string | null;
   signatureCounter: string | null;
@@ -42,6 +43,31 @@ interface ResolvedTseContext {
   publicKey: string | null;
   qrString: string | null;
   error: string | null;
+}
+
+function normalizeDsfinvkTimeFormat(
+  rawQr: string | null,
+  fixUtcToUnix: boolean,
+): {
+  effectiveQr: string | null;
+  hasUtcTimeBug: boolean;
+  wasCorrected: boolean;
+} {
+  if (!rawQr) {
+    return { effectiveQr: null, hasUtcTimeBug: false, wasCorrected: false };
+  }
+  const parts = rawQr.trim().split(';');
+  const hasUtcTimeBug = parts.length >= 10 && parts[0] === 'V0' && parts[9] === 'utcTime';
+  if (!hasUtcTimeBug || !fixUtcToUnix) {
+    return { effectiveQr: rawQr.trim(), hasUtcTimeBug, wasCorrected: false };
+  }
+  const fixedParts = [...parts];
+  fixedParts[9] = 'unixTime';
+  return {
+    effectiveQr: fixedParts.join(';'),
+    hasUtcTimeBug: true,
+    wasCorrected: true,
+  };
 }
 
 export interface TseQrPanelProps {
@@ -115,6 +141,7 @@ function resolveFromReceiptBackup(doc: ReceiptBackupDoc): ResolvedTseContext {
   return {
     receiptId: asNonEmptyString(rec.id),
     docType: asNonEmptyString(doc.type),
+    completedAt: asNonEmptyString(rec.completedAt) ?? asNonEmptyString(rec.createdAt),
     cashRegisterId: asNonEmptyString(doc.cashRegisterId) ?? asNonEmptyString(ctx?.clientId),
     transactionNumber:
       asNonEmptyString(tse?.transactionNumber) ??
@@ -146,6 +173,7 @@ function resolveFromLinkedReceipt(
   return {
     receiptId: asNonEmptyString(rec.id),
     docType: asNonEmptyString(rec.status),
+    completedAt: asNonEmptyString(rec.completedAt) ?? asNonEmptyString(rec.createdAt),
     cashRegisterId: asNonEmptyString(ctx?.clientId),
     transactionNumber:
       asNonEmptyString(rec.tseTransactionNumber) ?? asNonEmptyString(start?.transactionNumber),
@@ -189,6 +217,7 @@ export const TseQrPanel: React.FC<TseQrPanelProps> = ({
 }) => {
   const de = locale === 'de';
   const [eccLevel, setEccLevel] = useState<QrEccLevel>('L');
+  const [fixUtcToUnix, setFixUtcToUnix] = useState(true);
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const [qrRenderError, setQrRenderError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -232,12 +261,30 @@ export const TseQrPanel: React.FC<TseQrPanelProps> = ({
     return null;
   }, [receiptDoc, reconciliationDoc, activeReconciliationReceipt]);
 
-  const qrString = tseCtx?.qrString ?? null;
+  const rawQrString = tseCtx?.qrString ?? null;
+
+  const { effectiveQr: qrString, hasUtcTimeBug, wasCorrected } = useMemo(
+    () => normalizeDsfinvkTimeFormat(rawQrString, fixUtcToUnix),
+    [rawQrString, fixUtcToUnix],
+  );
 
   const parsedQr = useMemo(
     () => (qrString ? parseDsfinvkQrString(qrString) : null),
     [qrString],
   );
+
+  const logTimeShiftWarning = useMemo(() => {
+    if (!tseCtx?.completedAt || !parsedQr?.logTime) return null;
+    const compMs = Date.parse(tseCtx.completedAt);
+    const logMs = Date.parse(parsedQr.logTime);
+    if (Number.isNaN(compMs) || Number.isNaN(logMs)) return null;
+    const diffSec = Math.round((logMs - compMs) / 1000);
+    // Flag ~+1h (CET) or ~+2h (CEST) localtime-formatted-as-Z drift
+    if (Math.abs(diffSec - 3600) <= 600 || Math.abs(diffSec - 7200) <= 600) {
+      return diffSec;
+    }
+    return null;
+  }, [tseCtx?.completedAt, parsedQr?.logTime]);
 
   useEffect(() => {
     if (!qrString) {
@@ -514,6 +561,47 @@ export const TseQrPanel: React.FC<TseQrPanelProps> = ({
                   )}
                 </div>
 
+                {hasUtcTimeBug && (
+                  <div className={`tse-fix-banner ${wasCorrected ? 'is-fixed' : 'is-raw'}`}>
+                    <label className="checkbox-label tse-fix-toggle">
+                      <input
+                        type="checkbox"
+                        checked={fixUtcToUnix}
+                        onChange={(e) => setFixUtcToUnix(e.target.checked)}
+                      />
+                      <span>
+                        {de
+                          ? 'Zeitformat korrigieren (utcTime → unixTime)'
+                          : 'Fix time format (utcTime → unixTime)'}
+                      </span>
+                    </label>
+                    <div className="tse-fix-note">
+                      {wasCorrected
+                        ? de
+                          ? 'Die Swissbit-TSE signiert logTime als unixTime. Der angezeigte QR-Code verwendet unixTime, damit Prüf-Apps die Signatur erfolgreich verifizieren.'
+                          : 'The Swissbit TSE signs logTime as unixTime. The displayed QR uses unixTime so verification apps validate the signature.'
+                        : de
+                          ? 'Original-Rohwert (utcTime) aktiv — Prüf-Apps melden hierdurch „Signatur ungültig“.'
+                          : 'Showing unmodified raw value (utcTime) — verification apps will report "signature invalid".'}
+                    </div>
+                  </div>
+                )}
+
+                {logTimeShiftWarning !== null && (
+                  <div className="tse-warn-banner">
+                    <strong>
+                      {de
+                        ? `Zeitstempel-Versatz erkannt (+${Math.round(logTimeShiftWarning / 60)} Min.)`
+                        : `Timestamp drift detected (+${Math.round(logTimeShiftWarning / 60)} min)`}
+                    </strong>
+                    <div>
+                      {de
+                        ? 'TSE-logTime liegt gegenüber dem Belegzeitstempel verschoben (z. B. lokale Zeit als UTC/Z). Falls der TSE-Server zusätzlich processData Base64-dekodiert hat, kann dieser QR-Code clientseitig nicht repariert werden.'
+                        : 'TSE logTime is shifted relative to the receipt timestamp (e.g. local time formatted as UTC/Z). If the TSE server also Base64-decoded processData, this signature cannot be repaired client-side.'}
+                    </div>
+                  </div>
+                )}
+
                 <div className="tse-qr-actions">
                   <button
                     type="button"
@@ -609,7 +697,15 @@ export const TseQrPanel: React.FC<TseQrPanelProps> = ({
                 <dd className="mono">{parsedQr.signatureAlgorithm || '—'}</dd>
 
                 <dt>{de ? 'Zeitformat' : 'Time Format'}</dt>
-                <dd className="mono">{parsedQr.logTimeFormat || '—'}</dd>
+                <dd className="mono">
+                  {parsedQr.logTimeFormat || '—'}
+                  {wasCorrected && (
+                    <span className="tse-corrected-tag">
+                      {' '}
+                      ({de ? 'korrigiert aus utcTime' : 'corrected from utcTime'})
+                    </span>
+                  )}
+                </dd>
 
                 <dt>{de ? 'Signaturwert' : 'Signature Value'}</dt>
                 <dd className="mono break-all tse-long-val">
@@ -666,7 +762,13 @@ export const TseQrPanel: React.FC<TseQrPanelProps> = ({
               <div className="tse-qr-box">
                 <div className="card-header-row tse-raw-header">
                   <div className="tse-qr-label">
-                    {de ? 'Rohdaten DSFinV-K QR-Payload' : 'Raw DSFinV-K QR Payload'}
+                    {wasCorrected
+                      ? de
+                        ? 'Korrigierter DSFinV-K QR-Payload (unixTime)'
+                        : 'Corrected DSFinV-K QR Payload (unixTime)'
+                      : de
+                        ? 'Rohdaten DSFinV-K QR-Payload'
+                        : 'Raw DSFinV-K QR Payload'}
                   </div>
                   <button
                     type="button"
