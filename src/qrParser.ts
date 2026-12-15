@@ -200,3 +200,25 @@ export function parseBackupDocument(rawText: string): ParsedBackupDoc {
     return { kind: 'raw', json: null, rawText };
   }
 }
+
+export function normalizeReconciliationId(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  return s.length > 0 ? s : null;
+}
+
+export function formatZReportId(id: string | number | null | undefined): string {
+  if (id === null || id === undefined) return '—';
+  const s = String(id).trim();
+  if (!s) return '—';
+  return /^-?\d+$/.test(s) ? `Z#${s}` : s;
+}
+
+export function formatZReportDocRef(id: string | number | null | undefined): string {
+  const s = String(id ?? '').trim();
+  if (!s) return 'Z-0000';
+  if (/^-?\d+$/.test(s)) return `Z-${s.padStart(4, '0')}`;
+  const m = /^([A-Za-z]+)#(\d+)$/.exec(s);
+  if (m) return `${m[1].toUpperCase()}-${m[2].padStart(4, '0')}`;
+  return s.replace(/[^A-Za-z0-9_-]/g, '-');
+}

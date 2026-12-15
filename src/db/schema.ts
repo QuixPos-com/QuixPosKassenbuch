@@ -1,4 +1,4 @@
-import { parseBackupDocument } from '../qrParser';
+import { normalizeReconciliationId, parseBackupDocument } from '../qrParser';
 import type { DbAdapter, DbStatement } from './types';
 
 export const CURRENT_SCHEMA_VERSION = 2;
@@ -341,9 +341,8 @@ async function backfillZReportReceipts(db: DbAdapter): Promise<void> {
       const doc = parsed.doc;
       const rep = (doc.report ?? {}) as Record<string, unknown>;
       const recMeta = ((rep.reconciliation ?? doc.reconciliation) ?? {}) as Record<string, unknown>;
-      const recIdNum = Number(recMeta.id ?? doc.reconciliation?.id);
-      if (!Number.isFinite(recIdNum)) continue;
-      const recId = Math.trunc(recIdNum);
+      const recId = normalizeReconciliationId(recMeta.id ?? doc.reconciliation?.id);
+      if (!recId) continue;
 
       const seenIds = new Set<string>();
       if (Array.isArray(doc.receipts)) {
@@ -383,7 +382,7 @@ async function backfillZReportReceipts(db: DbAdapter): Promise<void> {
        FROM z_report_receipts zr
        WHERE zr.bucket = receipts.bucket
          AND zr.receipt_id = receipts.receipt_id
-       ORDER BY zr.reconciliation_id DESC
+       ORDER BY zr.s3_key DESC
        LIMIT 1
      )
      WHERE reconciliation_id IS NULL

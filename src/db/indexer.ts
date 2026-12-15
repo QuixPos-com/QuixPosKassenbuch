@@ -1,4 +1,4 @@
-import { classifyKeyCategory, parseBackupDocument } from '../qrParser';
+import { classifyKeyCategory, normalizeReconciliationId, parseBackupDocument } from '../qrParser';
 import type {
   ParsedBackupDoc,
   ReceiptBackupDoc,
@@ -123,7 +123,7 @@ INSERT OR REPLACE INTO receipts (
     SELECT zr.reconciliation_id
     FROM z_report_receipts zr
     WHERE zr.bucket = ? AND zr.receipt_id = ?
-    ORDER BY zr.reconciliation_id DESC
+    ORDER BY zr.s3_key DESC
     LIMIT 1
   )),
   ?, ?, ?, ?, ?,
@@ -399,7 +399,7 @@ function buildReceiptStatements(
       numOrNull(r.cashGiven),
       numOrNull(r.cashChange),
       strOrNull(r.returnOf),
-      intOrNull(r.reconciliationId),
+      normalizeReconciliationId(r.reconciliationId),
       bucket,
       strOrNull(r.id),
       strOrNull(r.customerNumber),
@@ -474,7 +474,7 @@ function buildZReportStatements(
   const paymentTotals = asRecord(rep.paymentTotals) ?? {};
   const tseDevice = asRecord(doc.tse?.device);
 
-  const reconciliationId = intOrNull(recMeta.id ?? doc.reconciliation?.id);
+  const reconciliationId = normalizeReconciliationId(recMeta.id ?? doc.reconciliation?.id);
   const taxRowsRaw = Array.isArray(rep.taxRows) ? rep.taxRows : [];
   const cancelledRaw = Array.isArray(rep.cancelled) ? rep.cancelled : [];
 
@@ -562,7 +562,7 @@ function buildZReportStatements(
       reconciliationId,
       strOrNull(recMeta.createdAt ?? doc.reconciliation?.createdAt),
       boolToIntOrNull(recMeta.s3Synced),
-      intOrNull(prevRec?.id),
+      normalizeReconciliationId(prevRec?.id),
       strOrNull(prevRec?.createdAt),
       boolToIntOrNull(prevRec?.s3Synced),
 

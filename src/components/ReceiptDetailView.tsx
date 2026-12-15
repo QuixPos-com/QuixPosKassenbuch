@@ -3,6 +3,7 @@ import { getDatabase, loadReconciliationCrossCheck } from '../db';
 import {
   extractParsedDocDate,
   extractTimestampFromKey,
+  normalizeReconciliationId,
   parseDocTimestampMs,
 } from '../qrParser';
 import {
@@ -158,16 +159,13 @@ export const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
       string,
       unknown
     >;
-    const recId = Number(recMeta.id);
-    if (!Number.isFinite(recId)) {
+    const recId = normalizeReconciliationId(recMeta.id);
+    if (!recId) {
       setDbCrossCheck(null);
       return;
     }
     const prevRec = (rep.previousReconciliation ?? null) as Record<string, unknown> | null;
-    const prevRecId =
-      prevRec && prevRec.id !== null && prevRec.id !== undefined && Number.isFinite(Number(prevRec.id))
-        ? Number(prevRec.id)
-        : null;
+    const prevRecId = normalizeReconciliationId(prevRec?.id);
 
     const embeddedReceiptIds = Array.isArray(parsedDoc.doc.receipts)
       ? parsedDoc.doc.receipts

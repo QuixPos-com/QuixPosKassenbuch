@@ -1,3 +1,4 @@
+import { formatZReportDocRef, formatZReportId } from '../qrParser';
 import type { DbAdapter } from '../db/types';
 
 export type ChartOfAccounts = 'SKR03' | 'SKR04';
@@ -192,7 +193,7 @@ function lexwareTaxKeyForRate(rate: number): string {
 
 interface ZReportRow {
   s3_key: string;
-  reconciliation_id: number;
+  reconciliation_id: string | number;
   created_at: string;
   currency: string;
   first_receipt_id: string | null;
@@ -237,7 +238,7 @@ interface ReceiptExportRow {
   tax_7_tax: number;
   tax_0_gross: number;
   payment_method: string | null;
-  reconciliation_id: number | null;
+  reconciliation_id: string | number | null;
   tse_transaction_number: string | null;
   sumup_card_type: string | null;
 }
@@ -277,7 +278,7 @@ export async function buildBookingRowsFromDb(
          cash_difference, cash_balance_new
        FROM z_reports
        WHERE ${whereParts.join(' AND ')}
-       ORDER BY reconciliation_id ASC, created_at ASC`,
+       ORDER BY created_at ASC, s3_key ASC`,
       params,
     );
 
@@ -298,7 +299,8 @@ export async function buildBookingRowsFromDb(
     for (const z of zReports) {
       const dateIso = String(z.created_at ?? '').slice(0, 10);
       if (!dateIso) continue;
-      const docRef = `Z-${String(z.reconciliation_id).padStart(4, '0')}`;
+      const zLabel = formatZReportId(z.reconciliation_id);
+      const docRef = formatZReportDocRef(z.reconciliation_id);
       const currency = z.currency || 'EUR';
       const rangeSuffix =
         z.first_receipt_id && z.last_receipt_id
@@ -316,7 +318,7 @@ export async function buildBookingRowsFromDb(
           rows.push({
             dateIso,
             docRef,
-            text: truncate(`Tagesumsatz ${num(tr.rate)}% Z#${z.reconciliation_id}${rangeSuffix}`, 60),
+            text: truncate(`Tagesumsatz ${num(tr.rate)}% ${zLabel}${rangeSuffix}`, 60),
             amount: Math.abs(gross),
             debitAccount: isPositive ? acc.cashAccount : revAcc,
             creditAccount: isPositive ? revAcc : acc.cashAccount,
@@ -335,7 +337,7 @@ export async function buildBookingRowsFromDb(
         rows.push({
           dateIso,
           docRef,
-          text: truncate(`Tagesumsatz Z#${z.reconciliation_id}${rangeSuffix}`, 60),
+          text: truncate(`Tagesumsatz ${zLabel}${rangeSuffix}`, 60),
           amount: Math.abs(gross),
           debitAccount: isPositive ? acc.cashAccount : acc.revenue19Account,
           creditAccount: isPositive ? acc.revenue19Account : acc.cashAccount,
@@ -357,7 +359,7 @@ export async function buildBookingRowsFromDb(
         rows.push({
           dateIso,
           docRef,
-          text: truncate(`Kartenzahlungen SumUp Z#${z.reconciliation_id}`, 60),
+          text: truncate(`Kartenzahlungen SumUp ${zLabel}`, 60),
           amount: Math.abs(cardTotal),
           debitAccount: isPositive ? acc.cardTransitAccount : acc.cashAccount,
           creditAccount: isPositive ? acc.cashAccount : acc.cardTransitAccount,
@@ -378,7 +380,7 @@ export async function buildBookingRowsFromDb(
           dateIso,
           docRef,
           text: truncate(
-            `Kasseneinlage (${num(z.deposits_count)}x) Z#${z.reconciliation_id}`,
+            `Kasseneinlage (${num(z.deposits_count)}x) ${zLabel}`,
             60,
           ),
           amount: deposits,
@@ -401,7 +403,7 @@ export async function buildBookingRowsFromDb(
           dateIso,
           docRef,
           text: truncate(
-            `Kassenentnahme (${num(z.withdrawals_count)}x) Z#${z.reconciliation_id}`,
+            `Kassenentnahme (${num(z.withdrawals_count)}x) ${zLabel}`,
             60,
           ),
           amount: withdrawals,
@@ -425,7 +427,7 @@ export async function buildBookingRowsFromDb(
           dateIso,
           docRef,
           text: truncate(
-            `Kassendifferenz (${isSurplus ? 'Überschuss' : 'Fehlbetrag'}) Z#${z.reconciliation_id}`,
+            `Kassendifferenz (${isSurplus ? 'Überschuss' : 'Fehlbetrag'}) ${zLabel}`,
             60,
           ),
           amount: Math.abs(cashDiff),

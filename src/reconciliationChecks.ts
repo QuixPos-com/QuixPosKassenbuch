@@ -1,3 +1,4 @@
+import { formatZReportId } from './qrParser';
 import type { ReceiptRecord, ReconciliationBackupDoc, UiLocale } from './types';
 
 export type SanityStatus = 'pass' | 'warn' | 'fail' | 'info';
@@ -11,7 +12,7 @@ export interface SanityCheckItem {
 }
 
 export interface DbReconciliationCrossCheck {
-  reconciliationId: number;
+  reconciliationId: string;
   cachedTotalObjectsForBucket: number;
   catalogTotalObjectsForBucket: number;
   dbReceiptCount: number;
@@ -30,7 +31,7 @@ export interface DbReconciliationCrossCheck {
   dbCashGross: number;
   dbCardGross: number;
   dbTseErrorCount: number;
-  prevZReportId: number | null;
+  prevZReportId: string | null;
   prevZCashBalanceNew: number | null;
 }
 
@@ -384,8 +385,8 @@ export function runReconciliationSanityChecks(
         label: de ? 'S3-Einzelbelege (SQLite-Abgleich)' : 'S3 Individual Files (SQLite Cross-Check)',
         status: 'info',
         summary: de
-          ? `Noch keine Einzelbelege für Z#${dbCross.reconciliationId} in SQLite gecacht („Alle lokal cachen“ ausführen)`
-          : `No individual receipts cached in SQLite for Z#${dbCross.reconciliationId} yet (run "Cache All Locally")`,
+          ? `Noch keine Einzelbelege für ${formatZReportId(dbCross.reconciliationId)} in SQLite gecacht („Alle lokal cachen“ ausführen)`
+          : `No individual receipts cached in SQLite for ${formatZReportId(dbCross.reconciliationId)} yet (run "Cache All Locally")`,
       });
     } else if (dbCross.dbReceiptCount < embedded.length && !cacheComplete) {
       checks.push({
@@ -419,8 +420,8 @@ export function runReconciliationSanityChecks(
         summary:
           dbCountOk && dbGrossOk && dbPayOk
             ? de
-              ? `${dbCross.dbReceiptCount} S3-Einzeldateien stimmen exakt mit Z#${dbCross.reconciliationId} überein (${fmtMoney(dbPosGross, currency, locale)})`
-              : `${dbCross.dbReceiptCount} standalone S3 files match Z#${dbCross.reconciliationId} exactly (${fmtMoney(dbPosGross, currency, locale)})`
+              ? `${dbCross.dbReceiptCount} S3-Einzeldateien stimmen exakt mit ${formatZReportId(dbCross.reconciliationId)} überein (${fmtMoney(dbPosGross, currency, locale)})`
+              : `${dbCross.dbReceiptCount} standalone S3 files match ${formatZReportId(dbCross.reconciliationId)} exactly (${fmtMoney(dbPosGross, currency, locale)})`
             : de
               ? `Abweichung zu S3-Einzeldateien: ${dbCross.dbReceiptCount} vs. ${embedded.length} Belege, ${fmtMoney(dbPosGross, currency, locale)} vs. ${fmtMoney(repGrossTotal, currency, locale)}`
               : `Mismatch vs. S3 files: ${dbCross.dbReceiptCount} vs. ${embedded.length} receipts, ${fmtMoney(dbPosGross, currency, locale)} vs. ${fmtMoney(repGrossTotal, currency, locale)}`,
@@ -440,11 +441,11 @@ export function runReconciliationSanityChecks(
           status: carryOk ? 'pass' : 'fail',
           summary: carryOk
             ? de
-              ? `Z#${dbCross.prevZReportId} Endbestand (${fmtMoney(dbCross.prevZCashBalanceNew, currency, locale)}) = Anfangsbestand (${fmtMoney(cashOld, currency, locale)})`
-              : `Z#${dbCross.prevZReportId} closing (${fmtMoney(dbCross.prevZCashBalanceNew, currency, locale)}) = opening (${fmtMoney(cashOld, currency, locale)})`
+              ? `${formatZReportId(dbCross.prevZReportId)} Endbestand (${fmtMoney(dbCross.prevZCashBalanceNew, currency, locale)}) = Anfangsbestand (${fmtMoney(cashOld, currency, locale)})`
+              : `${formatZReportId(dbCross.prevZReportId)} closing (${fmtMoney(dbCross.prevZCashBalanceNew, currency, locale)}) = opening (${fmtMoney(cashOld, currency, locale)})`
             : de
-              ? `Übertragsbruch zu Z#${dbCross.prevZReportId}: ${fmtDelta(carryDiff, currency, locale)}`
-              : `Carryover break from Z#${dbCross.prevZReportId}: ${fmtDelta(carryDiff, currency, locale)}`,
+              ? `Übertragsbruch zu ${formatZReportId(dbCross.prevZReportId)}: ${fmtDelta(carryDiff, currency, locale)}`
+              : `Carryover break from ${formatZReportId(dbCross.prevZReportId)}: ${fmtDelta(carryDiff, currency, locale)}`,
         });
       } else {
         checks.push({
@@ -452,8 +453,8 @@ export function runReconciliationSanityChecks(
           label: de ? 'Kassen-Übertrag vom Vorabschluss' : 'Cash Carryover from Previous Z-Report',
           status: 'info',
           summary: de
-            ? `Vorabschluss Z#${String(prevRecMeta.id)} noch nicht in SQLite gecacht`
-            : `Previous report Z#${String(prevRecMeta.id)} not cached in SQLite yet`,
+            ? `Vorabschluss ${formatZReportId(String(prevRecMeta.id))} noch nicht in SQLite gecacht`
+            : `Previous report ${formatZReportId(String(prevRecMeta.id))} not cached in SQLite yet`,
         });
       }
     }

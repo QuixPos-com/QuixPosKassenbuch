@@ -659,7 +659,7 @@ export const App: React.FC = () => {
       }
       const zSummary = zReportSummaries[key];
       if (zSummary && zSummary.reconciliation_id !== null) {
-        const zIdStr = String(zSummary.reconciliation_id);
+        const zIdStr = String(zSummary.reconciliation_id).toLowerCase();
         if (zIdStr.includes(needle) || `z#${zIdStr}`.includes(needle)) {
           return true;
         }
@@ -677,7 +677,7 @@ export const App: React.FC = () => {
       if (cached?.kind === 'reconciliation') {
         const zId = cached.doc.reconciliation?.id;
         if (zId !== undefined && zId !== null) {
-          const zIdStr = String(zId);
+          const zIdStr = String(zId).toLowerCase();
           return zIdStr.includes(needle) || `z#${zIdStr}`.includes(needle);
         }
       }

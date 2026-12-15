@@ -19,7 +19,7 @@ export interface MonthlyStatRow {
 
 export interface DailyZPoint {
   s3Key: string;
-  reconciliationId: number;
+  reconciliationId: string;
   date: string; // YYYY-MM-DD
   createdAt: string;
   salesCount: number;
@@ -100,7 +100,7 @@ export interface DashboardAnalytics {
   midtermGrowthPct: number | null;
 
   // Cashbook & Cash Balance KPIs
-  latestZReportId: number | null;
+  latestZReportId: string | null;
   latestZReportDate: string | null;
   latestZReportKey: string | null;
   currentCashBalance: number | null;
@@ -159,8 +159,8 @@ const CANONICAL_RECEIPT_RANK_SQL = `
 export async function loadReconciliationCrossCheck(
   db: DbAdapter,
   bucket: string,
-  reconciliationId: number,
-  previousReconciliationId?: number | null,
+  reconciliationId: string,
+  previousReconciliationId?: string | null,
   embeddedReceiptIds?: string[],
 ): Promise<DbReconciliationCrossCheck> {
   const [objRow] = await db.select<{ total: number; cached: number }>(
@@ -205,14 +205,14 @@ export async function loadReconciliationCrossCheck(
        FROM receipts
        WHERE bucket = ?
          AND (
-           reconciliation_id = ?
+           CAST(reconciliation_id AS TEXT) = ?
            OR (
              reconciliation_id IS NULL
              AND (
                receipt_id IN (
                  SELECT zr.receipt_id
                  FROM z_report_receipts zr
-                 WHERE zr.bucket = ? AND zr.reconciliation_id = ?
+                 WHERE zr.bucket = ? AND CAST(zr.reconciliation_id AS TEXT) = ?
                )
                ${inlineIdsClause}
              )
@@ -240,21 +240,21 @@ export async function loadReconciliationCrossCheck(
     matchParams,
   );
 
-  let prevZReportId: number | null = null;
+  let prevZReportId: string | null = null;
   let prevZCashBalanceNew: number | null = null;
-  if (previousReconciliationId !== null && previousReconciliationId !== undefined) {
+  if (previousReconciliationId !== null && previousReconciliationId !== undefined && previousReconciliationId !== '') {
     const [prevRow] = await db.select<{
-      reconciliation_id: number;
+      reconciliation_id: string | number;
       cash_balance_new: number | null;
     }>(
       `SELECT reconciliation_id, cash_balance_new
        FROM z_reports
-       WHERE bucket = ? AND reconciliation_id = ?
+       WHERE bucket = ? AND CAST(reconciliation_id AS TEXT) = ?
        LIMIT 1`,
-      [bucket, previousReconciliationId],
+      [bucket, String(previousReconciliationId)],
     );
     if (prevRow && prevRow.cash_balance_new !== null) {
-      prevZReportId = Number(prevRow.reconciliation_id);
+      prevZReportId = String(prevRow.reconciliation_id);
       prevZCashBalanceNew = Number(prevRow.cash_balance_new);
     }
   }
@@ -316,7 +316,7 @@ export async function loadDashboardAnalytics(
          deposits, deposits_count, withdrawals, withdrawals_count
        FROM z_reports
        WHERE bucket = ?
-       ORDER BY reconciliation_id ASC, created_at ASC`,
+       ORDER BY created_at ASC, s3_key ASC`,
       [bucket],
     ),
     db.select<Record<string, unknown>>(
@@ -405,7 +405,7 @@ export async function loadDashboardAnalytics(
     const createdAt = String(row.created_at ?? '');
     return {
       s3Key: String(row.s3_key ?? ''),
-      reconciliationId: num(row.reconciliation_id),
+      reconciliationId: String(row.reconciliation_id ?? ''),
       date: createdAt.slice(0, 10),
       createdAt,
       salesCount: num(row.sales_count),

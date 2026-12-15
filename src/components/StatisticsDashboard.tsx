@@ -6,6 +6,7 @@ import {
   type SyncProgress,
 } from '../db';
 import type { ExportFormat } from '../export/accountingExport';
+import { formatZReportId } from '../qrParser';
 import type { UiLocale } from '../types';
 
 interface StatisticsDashboardProps {
@@ -372,8 +373,8 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                 <div className="kpi-sub">
                   {data.latestZReportId !== null
                     ? de
-                      ? `Stand Z#${data.latestZReportId} (${fmtShortDate(data.latestZReportDate, locale)})`
-                      : `As of Z#${data.latestZReportId} (${fmtShortDate(data.latestZReportDate, locale)})`
+                      ? `Stand ${formatZReportId(data.latestZReportId)} (${fmtShortDate(data.latestZReportDate, locale)})`
+                      : `As of ${formatZReportId(data.latestZReportId)} (${fmtShortDate(data.latestZReportDate, locale)})`
                     : '—'}
                 </div>
                 <div className="kpi-meta">
@@ -529,7 +530,7 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                             onClick={() => onOpenObject(p.s3Key)}
                           >
                             <title>
-                              {`Z#${p.reconciliationId} (${p.date}): ${fmtMoney(p.grossTotal, p.currency, locale)} · ${p.salesCount} ${de ? 'Verkäufe' : 'sales'} · 14d SMA: ${fmtMoney(dailyChart.ma14Values[i], p.currency, locale)} · 100d SMA: ${fmtMoney(dailyChart.ma100Values[i], p.currency, locale)}`}
+                              {`${formatZReportId(p.reconciliationId)} (${p.date}): ${fmtMoney(p.grossTotal, p.currency, locale)} · ${p.salesCount} ${de ? 'Verkäufe' : 'sales'} · 14d SMA: ${fmtMoney(dailyChart.ma14Values[i], p.currency, locale)} · 100d SMA: ${fmtMoney(dailyChart.ma100Values[i], p.currency, locale)}`}
                             </title>
                           </rect>
                           {i % dailyChart.xLabelStep === 0 && (
@@ -817,7 +818,7 @@ export const StatisticsDashboard: React.FC<StatisticsDashboardProps> = ({
                         const hasDiff = Math.abs(z.cashDifference) > 0.015;
                         return (
                           <tr key={z.s3Key} onClick={() => onOpenObject(z.s3Key)}>
-                            <td className="mono">Z#{z.reconciliationId}</td>
+                            <td className="mono">{formatZReportId(z.reconciliationId)}</td>
                             <td className="mono">{z.date}</td>
                             <td className="num">{z.salesCount}</td>
                             <td className="num amount-strong">

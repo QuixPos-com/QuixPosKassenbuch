@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReceiptListSummary, ZReportListSummary } from '../db';
+import { formatZReportId } from '../qrParser';
 import type { BackupCategory, ParsedBackupDoc, S3ObjectSummary, UiLocale } from '../types';
 
 export interface IndexedS3Object {
@@ -224,7 +225,7 @@ export const VirtualizedObjectList: React.FC<VirtualizedObjectListProps> = React
                 const rowTitle = dbSummary?.receipt_id
                   ? `${dbSummary.receipt_id} · ${filename}`
                   : zId !== null && zId !== undefined
-                    ? `Z#${zId} · ${filename}`
+                    ? `${formatZReportId(zId)} · ${filename}`
                     : filename;
                 const isSelected = obj.key === selectedKey;
 

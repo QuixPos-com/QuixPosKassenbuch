@@ -33,12 +33,12 @@ export interface ReceiptListSummary {
   currency: string | null;
   payment_method: string | null;
   completed_at: string | null;
-  reconciliation_id: number | null;
+  reconciliation_id: string | number | null;
 }
 
 export interface ZReportListSummary {
   s3_key: string;
-  reconciliation_id: number | null;
+  reconciliation_id: string | number | null;
   created_at: string | null;
   gross_total: number | null;
   currency: string | null;
@@ -47,7 +47,7 @@ export interface ZReportListSummary {
 
 export interface ZReportSummaryRow {
   s3_key: string;
-  reconciliation_id: number | null;
+  reconciliation_id: string | number | null;
   created_at: string | null;
   sales_count: number | null;
   gross_total: number | null;
@@ -290,7 +290,7 @@ export async function loadZReportSummaries(
        cash_balance_old, cash_balance_new, cash_difference, currency
      FROM z_reports
      WHERE bucket = ?
-     ORDER BY reconciliation_id DESC, created_at DESC`,
+     ORDER BY created_at DESC, s3_key DESC`,
     [bucket],
   );
 }
